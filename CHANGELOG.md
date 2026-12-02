@@ -1,5 +1,14 @@
 # Changelog
 
+- **2026-12-02** -- The engine image builds from a context that carries its two fetched inputs: `zig/Dockerfile` now
+  `COPY`s `zig.tar.xz` and the `xgrammar` checkout instead of `curl`ing and `git clone`ing them, so a Spark without a
+  network builds the same image and the build is reproducible from pinned inputs. `scripts/build-context.sh` stages
+  the context (a `zig.tar.xz` or `xgrammar/` already in the tree wins, else it fetches them and checks `ZIG_SHA256`
+  and the commit `XGRAMMAR_REF` names); `scripts/prepare.sh` calls it before `docker build`. The image's `tf.patches`
+  label is the hash of `zig/patches` and `zig/Dockerfile`, so this changes it: an image built before this entry is
+  rebuilt once, from the same patches and the same Zig and xgrammar commits. No setting, default or measured number
+  changes.
+
 - **2026-11-04** -- `0053` (Hector, [hecisaza](https://github.com/hecisaza)): a tool-call block (`<tool_call>`,
   `<|tool_call>` or `<x:tool_call>`) whose payload opens with a DSML opener but is shorter than that opener and its
   closer together made the parser cut both from it, a slice past the payload's start. A safety-checked build panics

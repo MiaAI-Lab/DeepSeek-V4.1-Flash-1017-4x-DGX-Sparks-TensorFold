@@ -14,10 +14,8 @@ ARG PYAV_VERSION=18.1.0
 RUN pip install --no-cache-dir "av==${PYAV_VERSION}" && python3 -c "import av, PIL; print('PyAV', av.__version__)"
 ARG ZIG_VERSION
 ARG ZIG_SHA256
-RUN curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz" && \
-    echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - && \
-    mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm /tmp/zig.tar.xz && \
-    /opt/zig/zig version
+COPY zig.tar.xz /tmp/zig.tar.xz
+RUN echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - && mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm -f /tmp/zig.tar.xz && /opt/zig/zig version
 ARG TF_REPO
 ARG TF_REF
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
@@ -33,11 +31,10 @@ RUN timeout 120s /opt/zig/zig test /tensorfold/zig/src/families/dsv41/link.zig -
 # Structured output (0036): libtfgrammar, TensorFold's C ABI over xgrammar (Apache-2.0), built by `zig build grammar`
 # from xgrammar's v0.2.8 release (the one tf_grammar.cc is written against) with its submodules; the server loads it at
 # the first structured request (TENSORFOLD_GRAMMAR_LIB). The checkout is deleted after the build; its licenses stay.
-ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
-RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \
-      https://github.com/mlc-ai/xgrammar /opt/xgrammar && \
-    test "$(git -C /opt/xgrammar rev-parse HEAD)" = "${XGRAMMAR_REF}"
+COPY xgrammar /opt/xgrammar
+RUN test "$(git -C /opt/xgrammar rev-parse HEAD)" = "${XGRAMMAR_REF}"
+
 ARG SM=121
 RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Doptimize=ReleaseFast \
       -Dxgrammar=/opt/xgrammar --prefix /opt/tensorfold -j"$(nproc)" install native grammar && \

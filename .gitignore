@@ -2,3 +2,6 @@ scripts/local.sh
 .env
 work/
 __pycache__/
+# the engine image's build inputs (scripts/build-context.sh): fetched when absent, never committed
+zig.tar.xz
+xgrammar/

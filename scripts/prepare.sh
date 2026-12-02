@@ -55,7 +55,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   log "Building $IMAGE (TensorFold ${TF_REF:0:12} with $(compgen -G 'zig/patches/*.patch' | wc -l) patches, Zig $ZIG_VERSION; ~5 min)"
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
-  mkdir -p "$ctx/zig"; cp -r zig/patches "$ctx/zig/patches"; cp zig/Dockerfile "$ctx/Dockerfile"
+  ./scripts/build-context.sh "$ctx"
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
   docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" --build-arg TF_REF="$TF_REF" --build-arg ZIG_VERSION="$ZIG_VERSION" \
