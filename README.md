@@ -545,6 +545,7 @@ stop.sh                   stop all four ranks
 scripts/config.sh         settings and their defaults
 scripts/nodes.sh          workers, links, ring detection, NCCL graph files, NFS volumes
 scripts/prepare.sh        image, checkpoint, kit, weight files, served folder, NFS checks
+scripts/build-context.sh  the image's build context: zig/patches, zig/Dockerfile, zig.tar.xz, xgrammar/
 scripts/banner.sh         the start banner
 zig/Dockerfile            the engine image
 zig/patches/              the engine patches
