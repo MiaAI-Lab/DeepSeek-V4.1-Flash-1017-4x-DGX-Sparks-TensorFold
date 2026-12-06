@@ -1,0 +1,2088 @@
+From 56d1376d6857aab4709d1e04c4da66bcd6b35097 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 12:11:19 +0500
+Subject: [PATCH 56/57] dsv41 draft L2 keyed Gumbel coupled DSpark
+
+W2C-Gumbel + W2-Merge integration (from 2de87c5 + 7f9d19e):
+- L2 (TF_DS_GUMBEL_DRAFT=1): keyed Gumbel-coupled DSpark drafting for unmasked sampled (T > 0) streams with startup all-rank agreement (agreeGumbelDraft).
+- Adds tf_ds_markov_topk_kernel and tf_ds_markov_pick_keyed_kernel (0 stack / 0 spills on sm_121), unified gatherMarkov4 helper over RDMA/NCCL, fixed-address dr.samp arena buffer for PassGraphs safety, .pass wire frame v2, and upstream nucleus prefix clamp (keep = min(k, below + 1)) in sampling.zig.
+- Includes Overlap 4 integration test verifying L3 16-row copy-burst + pass suppression + L4b local top-K + L2 Gumbel resume.
+---
+ zig/kernels/cuda/dsv41_ops.cu         | 502 ++++++++++++++++
+ zig/src/families/dsv41/draft.zig      | 353 ++++++++++-
+ zig/src/families/dsv41/lanes.zig      | 803 +++++++++++++++++++++++++-
+ zig/src/families/dsv41/layer_main.zig |   4 +-
+ zig/src/families/dsv41/model.zig      |  35 +-
+ zig/src/families/dsv41/ops.zig        |  70 +++
+ zig/src/families/dsv41/sampling.zig   |  29 +-
+ 7 files changed, 1747 insertions(+), 49 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 0e36c7c..c73c239 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -945,3 +945,505 @@ extern "C" __global__ void tf_ds_assemble_rest_kernel(const uint4* part0, const
+     }
+     for (int c = threadIdx.x; c < ir8; c += blockDim.x) o[2 * ig8 + c] = rest[c];
+ }
++
++// ---- L2: Keyed Gumbel-Coupled DSpark Drafting (dsv41/draft.zig, dsv41/lanes.zig) ----
++// Fixed-width per-stream sampling parameters uploaded into a fixed-address arena buffer before each pass (PassGraphs-safe).
++struct TfDsPassSampling {
++    uint64_t seed;
++    double temperature;
++    double top_p;
++    double min_p;
++    uint64_t q0;       // position of pending token; Markov step j predicts pos = q0 + 1 + j
++    uint32_t top_k;    // requested top_k in [1, k_max] when eligible
++    uint32_t flags;    // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
++};
++
++// Candidate pair gathered across ranks (8 bytes -> even k_max is 16-byte float4-aligned for RDMA).
++struct TfDsMarkovCand {
++    float val;
++    uint32_t id;       // global vocabulary token ID (0..vocab-1); 0x7fffffffu = invalid/padding
++};
++
++__device__ __forceinline__ uint32_t tf_ds_float_ord(float v) {
++    if (v != v) return 0u;  // NaN maps to 0 (strictly below every non-NaN, including -inf = 0x007fffff)
++    const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);  // +0 and -0 equal
++    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
++}
++
++__device__ __forceinline__ float tf_ds_ord_to_float(uint32_t ord) {
++    const uint32_t u = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
++    return __uint_as_float(u);
++}
++
++__device__ __forceinline__ uint64_t tf_ds_markov_key(float v, uint32_t gid) {
++    const uint32_t ord = tf_ds_float_ord(v);
++    if (ord == 0u) return 0ull;
++    return ((uint64_t)ord << 32) | (uint64_t)(0xFFFFFFFFu - gid);
++}
++
++// True shard-local top-K over Markov-biased draft logits (lg + bias_fp16) in exact (score desc, global_id asc) total order.
++// Greedy/masked/unsupported streams (flags & 1 == 0) run a 1-pass argmax into slot 0 and pad slots 1..k_max-1 so the
++// cross-rank gather stays fixed-shape for PassGraphs. Handles arbitrary ties (even all columns equal) with zero overflow.
++// Grid: (N, 1, 1), Block: (1024, 1, 1).
++extern "C" __global__ void __launch_bounds__(1024) tf_ds_markov_topk_kernel(
++    const float* __restrict__ lg,
++    unsigned long long l_row,
++    const long long* __restrict__ tok,
++    int t_stride,
++    const int* __restrict__ slot_tbl,
++    const __half* __restrict__ cache,
++    const __half* __restrict__ stage,
++    int cols,
++    int vocab,
++    int vocab_lo,
++    const TfDsPassSampling* __restrict__ params,
++    TfDsMarkovCand* __restrict__ send,
++    int k_max) {
++    constexpr int kHistMax = 4096;
++    constexpr int kCandCap = 1024;
++    __shared__ unsigned int hist[kHistMax];
++    __shared__ uint64_t cand[kCandCap];
++    __shared__ uint64_t top_above[64];
++    __shared__ unsigned int wsum[32];
++    __shared__ unsigned int s_prefix, s_mask, s_left, s_bin_cnt, s_above_cnt, s_cand_cnt;
++    __shared__ int s_done;
++
++    const int r = (int)blockIdx.x;
++    const int tid = (int)threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const float ninf = -__int_as_float(0x7f800000);
++    const float* lg_row = lg + (unsigned long long)r * l_row;
++    const long long tk = tok[(size_t)r * (size_t)t_stride];
++    const int sl = (tk >= 0 && tk < (long long)vocab) ? slot_tbl[tk] : -1;
++    const __half* bias_row = (sl >= 0 && cache != nullptr)
++        ? (cache + (size_t)sl * (size_t)cols)
++        : (stage + (size_t)r * (size_t)cols);
++    const TfDsPassSampling p = params[r];
++    const bool sampled = (p.flags & 1u) != 0u;
++    TfDsMarkovCand* out_row = send + (size_t)r * (size_t)k_max;
++
++    int k = sampled ? (int)p.top_k : 1;
++    if (k < 1) k = 1;
++    if (k > k_max) k = k_max;
++    if (k > 64) k = 64;
++    if (k > cols) k = cols;
++
++    if (!sampled || k <= 1) {
++        uint64_t best_key = 0ull;
++        for (int c = tid; c < cols; c += 1024) {
++            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
++            const uint64_t key = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
++            if (key > best_key) best_key = key;
++        }
++        for (int off = 16; off > 0; off >>= 1) {
++            const uint64_t o = __shfl_down_sync(0xffffffffu, best_key, off);
++            if (o > best_key) best_key = o;
++        }
++        if (lane == 0) cand[warp] = best_key;
++        __syncthreads();
++        if (warp == 0) {
++            best_key = cand[lane];
++            for (int off = 16; off > 0; off >>= 1) {
++                const uint64_t o = __shfl_down_sync(0xffffffffu, best_key, off);
++                if (o > best_key) best_key = o;
++            }
++            if (lane == 0 && k_max > 0) {
++                if (best_key != 0ull && k > 0) {
++                    out_row[0].val = tf_ds_ord_to_float((uint32_t)(best_key >> 32));
++                    out_row[0].id = 0xFFFFFFFFu - (uint32_t)(best_key & 0xFFFFFFFFull);
++                } else {
++                    out_row[0].val = ninf;
++                    out_row[0].id = 0x7fffffffu;
++                }
++            }
++        }
++        for (int j = tid + 1; j < k_max; j += 1024) {
++            out_row[j].val = ninf;
++            out_row[j].id = 0x7fffffffu;
++        }
++        return;
++    }
++
++    if (tid == 0) {
++        s_prefix = 0u;
++        s_mask = 0u;
++        s_left = (unsigned int)k;
++        s_bin_cnt = 0u;
++        s_above_cnt = 0u;
++        s_cand_cnt = 0u;
++        s_done = 0;
++    }
++    __syncthreads();
++
++    const int trips = (cols + 1023) / 1024;
++    for (int pass = 0; pass < 3; ++pass) {
++        if (s_done) break;
++        const int shift = (pass == 0) ? 20 : ((pass == 1) ? 10 : 0);
++        const int nbins = (pass == 0) ? 4096 : 1024;
++        const unsigned int bmask = (pass == 0) ? 4095u : 1023u;
++        for (int b = tid; b < nbins; b += 1024) hist[b] = 0u;
++        __syncthreads();
++
++        const unsigned int prefix = s_prefix;
++        const unsigned int mask = s_mask;
++        for (int t = 0; t < trips; ++t) {
++            const int c = t * 1024 + tid;
++            unsigned int bin = 0xFFFFFFFFu;
++            if (c < cols) {
++                const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
++                const unsigned int ord = tf_ds_float_ord(v);
++                if ((ord & mask) == prefix) bin = (ord >> shift) & bmask;
++            }
++            const unsigned int peers = __match_any_sync(0xffffffffu, bin);
++            if (bin != 0xFFFFFFFFu && lane == (__ffs((int)peers) - 1)) {
++                atomicAdd(&hist[bin], (unsigned int)__popc(peers));
++            }
++        }
++        __syncthreads();
++
++        const int per_warp = nbins >> 5;
++        unsigned int local_sum = 0u;
++        const int w_lo = warp * per_warp;
++        for (int j = lane; j < per_warp; j += 32) local_sum += hist[w_lo + j];
++        for (int off = 16; off > 0; off >>= 1) local_sum += __shfl_down_sync(0xffffffffu, local_sum, off);
++        if (lane == 0) wsum[warp] = local_sum;
++        __syncthreads();
++
++        if (tid == 0) {
++            unsigned int left = s_left;
++            int target_w = 0;
++            for (int w = 31; w >= 0; --w) {
++                if (wsum[w] >= left) {
++                    target_w = w;
++                    break;
++                }
++                left -= wsum[w];
++            }
++            int b = (target_w + 1) * per_warp - 1;
++            const int b_min = target_w * per_warp;
++            for (; b > b_min; --b) {
++                if (hist[b] >= left) break;
++                left -= hist[b];
++            }
++            s_left = left;
++            s_prefix = prefix | ((unsigned int)b << shift);
++            s_mask = mask | (bmask << shift);
++            s_bin_cnt = hist[b];
++            if (hist[b] <= (unsigned int)kCandCap) s_done = 1;
++        }
++        __syncthreads();
++    }
++
++    const unsigned int cut_prefix = s_prefix;
++    const unsigned int cut_mask = s_mask;
++    const unsigned int need = s_left;
++    const unsigned int bin_cnt = s_bin_cnt;
++
++    if (bin_cnt <= (unsigned int)kCandCap) {
++        for (int c = tid; c < cols; c += 1024) {
++            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
++            const unsigned int ord = tf_ds_float_ord(v);
++            const unsigned int masked = ord & cut_mask;
++            if (masked > cut_prefix) {
++                const unsigned int at = atomicAdd(&s_above_cnt, 1u);
++                if (at < 64u) top_above[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
++            } else if (masked == cut_prefix) {
++                const unsigned int at = atomicAdd(&s_cand_cnt, 1u);
++                if (at < (unsigned int)kCandCap) cand[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
++            }
++        }
++        __syncthreads();
++
++        const int cnt = (int)(s_cand_cnt < (unsigned int)kCandCap ? s_cand_cnt : (unsigned int)kCandCap);
++        int pw = 1;
++        while (pw < cnt) pw <<= 1;
++        if (tid >= cnt && tid < pw) cand[tid] = 0ull;
++        for (int size = 2; size <= pw; size <<= 1) {
++            for (int stride = size >> 1; stride > 0; stride >>= 1) {
++                __syncthreads();
++                if (tid < pw) {
++                    const int j = tid ^ stride;
++                    if (j > tid) {
++                        const bool desc = (tid & size) == 0;
++                        const uint64_t a = cand[tid];
++                        const uint64_t b = cand[j];
++                        if ((a < b) == desc) {
++                            cand[tid] = b;
++                            cand[j] = a;
++                        }
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        const unsigned int above = s_above_cnt;
++        if ((unsigned int)tid < need && above + (unsigned int)tid < 64u) {
++            top_above[above + (unsigned int)tid] = cand[tid];
++        }
++    } else {
++        // Exact tie overflow (> kCandCap identical floats at cut_prefix, cut_mask == 0xffffffff):
++        // collect strictly greater items and select the lowest `need` indices via exact prefix sum.
++        const int chunk = (cols + 1023) / 1024;
++        const int c_lo = tid * chunk;
++        const int c_hi = (c_lo + chunk < cols) ? (c_lo + chunk) : cols;
++        unsigned int my_ties = 0u;
++        for (int c = c_lo; c < c_hi; ++c) {
++            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
++            const unsigned int ord = tf_ds_float_ord(v);
++            if (ord > cut_prefix) {
++                const unsigned int at = atomicAdd(&s_above_cnt, 1u);
++                if (at < 64u) top_above[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
++            } else if (ord == cut_prefix) {
++                ++my_ties;
++            }
++        }
++        unsigned int w_incl = my_ties;
++        for (int off = 1; off < 32; off <<= 1) {
++            const unsigned int up = __shfl_up_sync(0xffffffffu, w_incl, off);
++            if (lane >= off) w_incl += up;
++        }
++        const unsigned int w_excl = w_incl - my_ties;
++        if (lane == 31) wsum[warp] = w_incl;
++        __syncthreads();
++        if (warp == 0) {
++            unsigned int wt = wsum[lane];
++            unsigned int wt_incl = wt;
++            for (int off = 1; off < 32; off <<= 1) {
++                const unsigned int up = __shfl_up_sync(0xffffffffu, wt_incl, off);
++                if (lane >= off) wt_incl += up;
++            }
++            wsum[lane] = wt_incl - wt;
++        }
++        __syncthreads();
++        const unsigned int above = s_above_cnt;
++        unsigned int base = wsum[warp] + w_excl;
++        if (base < need && my_ties > 0u) {
++            for (int c = c_lo; c < c_hi; ++c) {
++                const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
++                if (tf_ds_float_ord(v) == cut_prefix) {
++                    if (above + base < 64u) top_above[above + base] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
++                    ++base;
++                    if (base >= need) break;
++                }
++            }
++        }
++    }
++
++    __syncthreads();
++    if (tid >= k && tid < 64) top_above[tid] = 0ull;
++    // Final 64-element descending bitonic sort of top_above[0..63]
++    for (int size = 2; size <= 64; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            __syncthreads();
++            if (tid < 64) {
++                const int j = tid ^ stride;
++                if (j > tid) {
++                    const bool desc = (tid & size) == 0;
++                    const uint64_t a = top_above[tid];
++                    const uint64_t b = top_above[j];
++                    if ((a < b) == desc) {
++                        top_above[tid] = b;
++                        top_above[j] = a;
++                    }
++                }
++            }
++        }
++    }
++    __syncthreads();
++    if (tid < k_max) {
++        const uint64_t key = (tid < k) ? top_above[tid] : 0ull;
++        if (key != 0ull) {
++            out_row[tid].val = tf_ds_ord_to_float((uint32_t)(key >> 32));
++            out_row[tid].id = 0xFFFFFFFFu - (uint32_t)(key & 0xFFFFFFFFull);
++        } else {
++            out_row[tid].val = ninf;
++            out_row[tid].id = 0x7fffffffu;
++        }
++    }
++}
++
++__device__ __forceinline__ uint64_t tf_ds_mix64(uint64_t x) {
++    x ^= x >> 30;
++    x *= 0xBF58476D1CE4E5B9ull;
++    x ^= x >> 27;
++    x *= 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++__device__ __forceinline__ double tf_ds_uniform_f64(uint64_t seed, uint64_t position, uint64_t id) {
++    uint64_t x = tf_ds_mix64(seed + 0x9E3779B97F4A7C15ull);
++    x = tf_ds_mix64(x ^ (position * 0xD1B54A32D192ED03ull));
++    x = tf_ds_mix64(x ^ id);
++    return (double)(x >> 11) * 0x1p-53 + 0x1p-54;
++}
++
++__device__ __forceinline__ double tf_ds_pairwise_sum_f64(const double* a, int n) {
++    if (n < 8) {
++        double res = 0.0;
++        for (int i = 0; i < n; ++i) res += a[i];
++        return res;
++    }
++    double r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
++    double r4 = a[4], r5 = a[5], r6 = a[6], r7 = a[7];
++    int i = 8;
++    const int end = n - (n % 8);
++    for (; i < end; i += 8) {
++        r0 += a[i + 0]; r1 += a[i + 1]; r2 += a[i + 2]; r3 += a[i + 3];
++        r4 += a[i + 4]; r5 += a[i + 5]; r6 += a[i + 6]; r7 += a[i + 7];
++    }
++    double res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
++    for (; i < n; ++i) res += a[i];
++    return res;
++}
++
++// Merge gathered [world, N, k_max] sorted candidates across ranks (order-invariant for 0,1,3,2 ring layout),
++// apply f64 top_p (strictly clamped keep <= k) and min_p, add exact f64 keyed splitmix64 Gumbel noise at
++// pos = q0 + 1 + step, and write the picked global token ID to out[r * o_stride].
++// Grid: (N, 1, 1), Block: (64, 1, 1).
++extern "C" __global__ void __launch_bounds__(64) tf_ds_markov_pick_keyed_kernel(
++    const TfDsMarkovCand* __restrict__ mg,
++    int world,
++    int n_streams,
++    int k_max,
++    const TfDsPassSampling* __restrict__ params,
++    int step,
++    long long* __restrict__ out,
++    int o_stride) {
++    __shared__ TfDsMarkovCand s_in[256];
++    __shared__ float s_val[64];
++    __shared__ uint32_t s_id[64];
++    __shared__ double s_scaled[64];
++    __shared__ double s_probs[64];
++    __shared__ double s_score[64];
++    __shared__ int s_k;
++    __shared__ double s_mx;
++    __shared__ double s_sum;
++
++    const int r = (int)blockIdx.x;
++    const int tid = (int)threadIdx.x;
++    const TfDsPassSampling p = params[r];
++    const bool sampled = (p.flags & 1u) != 0u;
++
++    if (!sampled) {
++        if (tid == 0) {
++            float bv = -__int_as_float(0x7f800000);
++            uint32_t bi = 0x7fffffffu;
++            bool have = false;
++            for (int w = 0; w < world; ++w) {
++                const TfDsMarkovCand c = mg[((size_t)w * (size_t)n_streams + (size_t)r) * (size_t)k_max];
++                if (c.id == 0x7fffffffu || c.val != c.val) continue;
++                if (!have || c.val > bv || (c.val == bv && c.id < bi)) {
++                    bv = c.val;
++                    bi = c.id;
++                    have = true;
++                }
++            }
++            out[(size_t)r * (size_t)o_stride] = have ? (long long)bi : 0ll;
++        }
++        return;
++    }
++
++    int want = (int)p.top_k;
++    if (want < 1) want = 1;
++    if (want > k_max) want = k_max;
++    if (want > 64) want = 64;
++
++    // Coalesced parallel load of each rank's top `want` candidates into shared memory.
++    for (int w = 0; w < world; ++w) {
++        if (tid < want) {
++            s_in[w * 64 + tid] = mg[((size_t)w * (size_t)n_streams + (size_t)r) * (size_t)k_max + (size_t)tid];
++        }
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        int p0 = 0, p1 = 0, p2 = 0, p3 = 0;
++        int got = 0;
++        for (int j = 0; j < want; ++j) {
++            int best_w = -1;
++            float bv = -__int_as_float(0x7f800000);
++            uint32_t bi = 0x7fffffffu;
++            for (int w = 0; w < world; ++w) {
++                const int idx = (w == 0) ? p0 : ((w == 1) ? p1 : ((w == 2) ? p2 : p3));
++                if (idx >= want) continue;
++                const TfDsMarkovCand c = s_in[w * 64 + idx];
++                if (c.id == 0x7fffffffu || c.val != c.val) continue;
++                if (best_w < 0 || c.val > bv || (c.val == bv && c.id < bi)) {
++                    best_w = w;
++                    bv = c.val;
++                    bi = c.id;
++                }
++            }
++            if (best_w < 0) break;
++            s_val[got] = bv;
++            s_id[got] = bi;
++            ++got;
++            if (best_w == 0) ++p0;
++            else if (best_w == 1) ++p1;
++            else if (best_w == 2) ++p2;
++            else ++p3;
++        }
++        s_k = got;
++    }
++    __syncthreads();
++
++    const int k = s_k;
++    if (k == 0) {
++        if (tid == 0) out[(size_t)r * (size_t)o_stride] = 0ll;
++        return;
++    }
++
++    const double t = p.temperature > 1e-6 ? p.temperature : 1e-6;
++    const uint64_t pos = p.q0 + 1ull + (uint64_t)step;
++    if (tid < k) {
++        const double sc = (double)s_val[tid] / t;
++        s_scaled[tid] = sc;
++        const double u = tf_ds_uniform_f64(p.seed, pos, (uint64_t)s_id[tid]);
++        s_score[tid] = sc - log(-log(u));
++    }
++    __syncthreads();
++
++    if (0.0 < p.top_p && p.top_p < 1.0) {
++        if (tid == 0) {
++            double mx = s_scaled[0];
++            for (int j = 1; j < k; ++j) if (s_scaled[j] > mx) mx = s_scaled[j];
++            s_mx = mx;
++        }
++        __syncthreads();
++        if (tid < k) s_probs[tid] = exp(s_scaled[tid] - s_mx);
++        __syncthreads();
++        if (tid == 0) s_sum = tf_ds_pairwise_sum_f64(s_probs, k);
++        __syncthreads();
++        if (tid < k) s_probs[tid] /= s_sum;
++        __syncthreads();
++        if (tid == 0) {
++            double acc = 0.0;
++            int below = 0;
++            for (int j = 0; j < k; ++j) {
++                acc += s_probs[j];
++                if (acc < p.top_p) ++below;
++            }
++            int keep = below + 1;
++            if (keep > k) keep = k;
++            const double ninf_d = -__longlong_as_double(0x7ff0000000000000ll);
++            for (int j = keep; j < k; ++j) s_score[j] = ninf_d;
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        if (p.min_p > 0.0) {
++            const double floor_v = s_scaled[0] + log(p.min_p);
++            const double ninf_d = -__longlong_as_double(0x7ff0000000000000ll);
++            for (int j = 0; j < k; ++j) {
++                if (s_scaled[j] < floor_v) s_score[j] = ninf_d;
++            }
++        }
++        int best = 0;
++        for (int j = 1; j < k; ++j) {
++            if (s_score[j] > s_score[best]) best = j;
++        }
++        out[(size_t)r * (size_t)o_stride] = (long long)s_id[best];
++    }
++}
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index d3b1431..74112b0 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -25,10 +25,78 @@ const mx = @import("mx.zig");
+ const exl3_experts = @import("exl3_experts.zig");
+ const markov_tokens = @import("markov_tokens.zig");
+ const draft2d = @import("draft2d.zig");
++const sampling = @import("sampling.zig");
+ 
+ const Engine = prompt.Engine;
+ const Chunk = prompt.Chunk;
+ 
++/// L2: fixed even shard-local top-K width for Keyed Gumbel-Coupled DSpark drafting (K_max * 8 B = 512 B = 32 float4s/stream,
++/// 16-byte aligned for all4 RDMA and fixed-shape inside PassGraphs).
++pub const gumbel_k_max: usize = 64;
++
++/// TF_DS_GUMBEL_DRAFT (default 1; 0 cleanly reverts to stock greedy DSpark for instant A/B).
++pub var gumbel_draft: bool = true;
++
++pub fn gumbelDraftEnv() bool {
++    const v = std.c.getenv("TF_DS_GUMBEL_DRAFT") orelse return true;
++    return !std.mem.eql(u8, std.mem.span(v), "0");
++}
++
++/// Fixed-width per-stream sampling descriptor matching CUDA `TfDsPassSampling` (48 B, 8-byte aligned).
++/// Uploaded into the fixed-address `dr.samp` arena buffer before each pass so `PassGraphs` stays graph-safe.
++pub const PassSampling = extern struct {
++    seed: u64 = 0,
++    temperature: f64 = 0.0,
++    top_p: f64 = 1.0,
++    min_p: f64 = 0.0,
++    q0: u64 = 0, // position of pending token; Markov step j (0..steps-1) predicts pos = q0 + 1 + j
++    top_k: u32 = 0, // requested top_k in [1, gumbel_k_max] when eligible
++    flags: u32 = 0, // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
++
++    pub const flag_sampled: u32 = 1;
++
++    pub fn isSampled(p: PassSampling) bool {
++        return (p.flags & flag_sampled) != 0;
++    }
++
++    pub fn forStream(
++        gumbel_on: bool,
++        q0: u64,
++        temperature: f64,
++        top_k: u32,
++        top_p: f64,
++        min_p: f64,
++        seed: u64,
++        has_grammar: bool,
++    ) PassSampling {
++        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and top_k <= gumbel_k_max;
++        if (!eligible) return .{ .q0 = q0 };
++        return .{
++            .seed = seed,
++            .temperature = temperature,
++            .top_p = top_p,
++            .min_p = min_p,
++            .q0 = q0,
++            .top_k = top_k,
++            .flags = flag_sampled,
++        };
++    }
++};
++
++/// Candidate tuple gathered across ranks matching CUDA `TfDsMarkovCand` (8 B -> even K_max is 16-byte aligned).
++pub const MarkovCand = extern struct {
++    val: f32,
++    id: u32, // global vocabulary token ID (0..vocab-1); invalid_id for padding
++
++    pub const invalid_id: u32 = 0x7fffffff;
++};
++
++comptime {
++    std.debug.assert(@sizeOf(PassSampling) == 48);
++    std.debug.assert(@sizeOf(MarkovCand) == 8);
++    std.debug.assert(gumbel_k_max % 2 == 0 and gumbel_k_max <= 64);
++}
++
+ /// MultiDecoder's stream slots in the served lane (--parallel 4): the pool's streams.
+ pub const max_streams = 16; // the most streams any stream setting (Model.streams) gives the pool
+ /// The served pool's streams when unset (--parallel 4); the four-node lane serves 16.
+@@ -258,34 +326,50 @@ fn pairGather(e: *const Engine, src: u64, dst: u64, R: usize, width: usize) !voi
+     return tw.pairGather(e, src, dst, R, width, 4);
+ }
+ 
+-/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 MarkovGather over the all4 RDMA ring (in NCCL rank order)
+-/// instead of falling back to 5x 4-rank NCCL allGathers/pass when `e.ring == null`.
++/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 Markov gathers (both stock greedy 16 B/row and L2 Gumbel
++/// top-K 512 B/row) over the `all4` RDMA ring in exact NCCL rank order (`0,1,3,2` `nccl[q]` layout) instead of
++/// 4-rank NCCL `allGather` when `e.ring == null`.
+ pub var markov_rdma: bool = true;
+ 
+-/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst.
++/// Unified 4-rank Markov gather (`[rows, row_bytes]` -> `[world, rows, row_bytes]` in exact NCCL rank order):
++/// routes through `tw.allGather4` (`all4` RDMA ring via `allGatherOrdered`, with automatic NCCL fallback if
++/// `tw.rings == null` or packet exceeds `ring_bytes`) when `markov_rdma` is enabled on 2D TP4; otherwise falls back
++/// to `e.gatherF32` (NCCL on 2D TP4, TP2 RDMA/NCCL on TP2). Fixed arena addresses (`dr.msc.send` / `dr.mg`) stay
++/// `PassGraphs`-safe in both modes.
++fn gatherMarkov4(e: *const Engine, send: u64, dst: u64, rows: usize, row_bytes: usize) !u64 {
++    if (markov_rdma) if (e.two) |tw| {
++        try tw.allGather4(e, send, dst, rows, row_bytes);
++        return dst;
++    };
++    try e.gatherF32(send, dst, (rows * row_bytes) / 4);
++    return dst;
++}
++
++/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst (stock greedy path).
+ const MarkovGather = struct {
+     e: *const Engine,
+     dst: u64,
+ 
+     fn run(ctx: *anyopaque, send: u64, rows: usize) anyerror!u64 {
+         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
+-        if (markov_rdma) if (g.e.two) |tw| {
+-            try tw.allGather4(g.e, send, g.dst, rows, 16);
+-            return g.dst;
+-        };
+-        try g.e.gatherF32(send, g.dst, rows * 4);
+-        return g.dst;
++        return gatherMarkov4(g.e, send, g.dst, rows, 16);
+     }
+ };
+ 
+-/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps): every pointer it reads is a fixed
+-/// buffer and every per-pass value (ids, positions, slots, the pick lists) is uploaded ahead of the replay.
++/// L2: gather fixed-width [rows, k_max] MarkovCand tuples (8 B each -> 512 B/row at K_max=64, 8 KiB max send / 32 KiB
++/// max dst at N=16) across all ranks into dst [world, rows, k_max] in NCCL rank order via the unified `gatherMarkov4` path.
++fn gatherTopK(e: *const Engine, send: u64, dst: u64, rows: usize, k_max: usize) !u64 {
++    return gatherMarkov4(e, send, dst, rows, k_max * @sizeOf(MarkovCand));
++}
++
++/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, gumbel): every pointer it reads is a fixed
++/// buffer and every per-pass value (ids, positions, slots, sampling descriptors, pick lists) is uploaded ahead of replay.
+ pub const PassGraphs = struct {
+     gpa: std.mem.Allocator,
+     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
+     captures: u64 = 0, // captures attempted (TF_DS_GRAPH_FAIL_TEST=RANK:N:pass counts them)
+ 
+-    pub const Key = struct { streams: u32, steps: u32 };
++    pub const Key = struct { streams: u32, steps: u32, gumbel: bool = false };
+ 
+     pub fn init(gpa: std.mem.Allocator) PassGraphs {
+         return .{ .gpa = gpa };
+@@ -302,8 +386,8 @@ pub const PassGraphs = struct {
+         return g.map.count();
+     }
+ 
+-    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize) !void {
+-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps) };
++    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, use_gumbel: bool) !void {
++        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .gumbel = use_gumbel };
+         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
+         // G0.3, as round.Graphs.run: every rank captures and instantiates (the map's room reserved first), then all
+         // agree before any launch; one failure fails the pass on every rank
+@@ -321,7 +405,7 @@ pub const PassGraphs = struct {
+                 failed = err;
+                 break :capture;
+             };
+-            dr.body(e, ch, pool, N, steps, null) catch |err| {
++            dr.body(e, ch, pool, N, steps, use_gumbel, null) catch |err| {
+                 if (cuda.graph.endCapture(e.s)) |got| {
+                     var x = got;
+                     x.deinit();
+@@ -422,7 +506,8 @@ pub const Drafter = struct {
+     // the Markov loop
+     mk: tri_markov.Markov,
+     msc: tri_markov.Scratch,
+-    mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
++    mg: u64, // gathered candidates: [world, max_streams, gumbel_k_max] MarkovCand (covers stock [world, max_streams, 4] fp32)
++    samp: u64 = 0, // fixed-address arena buffer: PassSampling [max_streams] uploaded before each pass (PassGraphs-safe)
+     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
+     // the confidence head
+     embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
+@@ -570,14 +655,17 @@ pub const Drafter = struct {
+             try e.s.synchronize(); // (the host table is freed next)
+         }
+         try dr.mk.fill(e.t, tok, k, cache, slot);
++        const markov_send_bytes = max_streams * gumbel_k_max * @sizeOf(MarkovCand);
+         dr.msc = .{
+             .pv = try a.take(max_streams * dr.mk.n_part * 4),
+             .pi = try a.take(max_streams * dr.mk.n_part * 4),
+-            .send = try a.take(max_streams * 4 * 4),
++            .send = try a.take(markov_send_bytes),
+             .stage = try a.take(max_streams * dr.mk.cols * 2),
+         };
+-        try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
+-        dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
++        try prompt.fill(e, dr.msc.send, 0, markov_send_bytes);
++        dr.mg = try a.take(dr.mk.world * markov_send_bytes);
++        dr.samp = try a.take(max_streams * @sizeOf(PassSampling));
++        try prompt.fill(e, dr.samp, 0, max_streams * @sizeOf(PassSampling));
+ 
+         dr.out = try a.take(max_streams * (max_block + 1) * 8);
+         // the confidence head
+@@ -708,12 +796,16 @@ pub const Drafter = struct {
+ 
+     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
+     /// confidences into drafts / confs. Each slot's rings hold its positions before q0 (absorbed).
+-    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, probe: ?Probe) !void {
++    /// When `gumbel_draft` is true and `pass_sampling` is supplied (and `probe == null`), runs L2 Keyed Gumbel-Coupled
++    /// Markov drafting via the fixed-address `dr.samp` buffer; otherwise runs stock greedy DSpark.
++    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, pass_sampling: ?[]const PassSampling, probe: ?Probe) !void {
+         const N = tokens.len;
+         const n = dr.n;
+         const R = N * n;
+         if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
+         if (steps == 0 or steps > n) return error.BadDraftPass;
++        const use_gumbel = gumbel_draft and pass_sampling != null and probe == null;
++        if (use_gumbel and pass_sampling.?.len != N) return error.BadDraftPass;
+         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
+         var hv: [6 * max_rows]i64 = @splat(0);
+         var hb: [max_rows * pick_pad]i64 = @splat(-1);
+@@ -738,6 +830,15 @@ pub const Drafter = struct {
+         var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
+         for (0..N) |i| ho[i * ts] = tokens[i];
+         try prompt.upload(e, dr.out, &ho, N * ts * 8);
++        if (use_gumbel) {
++            var hs: [max_streams]PassSampling = @splat(.{});
++            for (0..N) |i| {
++                hs[i] = pass_sampling.?[i];
++                if (q0[i] < 0) return error.BadDraftPass;
++                hs[i].q0 = @intCast(q0[i]);
++            }
++            try prompt.upload(e, dr.samp, &hs, N * @sizeOf(PassSampling));
++        }
+         var dprobe: DumpProbe = .{ .e = e, .dr = dr, .pool = pool, .R = R, .N = N, .steps = steps };
+         const dumping = ddump != null and ddump_count == ddump_pass and probe == null;
+         if (ddump != null) ddump_count += 1;
+@@ -745,7 +846,7 @@ pub const Drafter = struct {
+             ddump_on = true;
+             defer ddump_on = false;
+             dd(e, "rows", 0, dr.rows, hv.len * 8);
+-            try dr.body(e, ch, pool, N, steps, .{ .ctx = &dprobe, .at = DumpProbe.at });
++            try dr.body(e, ch, pool, N, steps, use_gumbel, .{ .ctx = &dprobe, .at = DumpProbe.at });
+             dd(e, "out", 0, dr.out, N * ts * 8);
+             if (ddump_node == 0) {
+                 var mb: [512]u8 = undefined;
+@@ -759,9 +860,9 @@ pub const Drafter = struct {
+             }
+         } else if (dprof and probe == null) {
+             pmark(e, .start);
+-            try dr.body(e, ch, pool, N, steps, null);
++            try dr.body(e, ch, pool, N, steps, use_gumbel, null);
+             prof_passes += 1;
+-        } else if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps) else try dr.body(e, ch, pool, N, steps, probe);
++        } else if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, use_gumbel) else try dr.body(e, ch, pool, N, steps, use_gumbel, probe);
+         // one host read: the drafts and the confidences
+         try e.s.synchronize();
+         var hc: [max_streams * max_block]f32 = undefined;
+@@ -813,8 +914,8 @@ pub const Drafter = struct {
+     }
+ 
+     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
+-    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column): what a pass graph captures.
+-    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, probe: ?Probe) !void {
++    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column, and `dr.samp`): what a pass graph captures.
++    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, use_gumbel: bool, probe: ?Probe) !void {
+         const c = e.c;
+         const t = e.t;
+         const n = dr.n;
+@@ -872,8 +973,36 @@ pub const Drafter = struct {
+         pmark(e, .head);
+         // the Markov loop: out [N, steps + 1], each stream's last token first
+         const ts = steps + 1;
+-        var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
++        if (use_gumbel) {
++            if (N > tri_markov.np or head.n != dr.mk.cols) return error.BadDraftPass;
++            const vocab_lo = dr.mk.seg0 * dr.mk.n_cols;
++            for (0..steps) |i| {
++                const tok = dr.out + 8 * i;
++                try dr.mk.bias(t, tok, ts, dr.mk.slot, dr.msc.stage, dr.mk.cols, N);
++                try e.ops.markovTopK(
++                    e.s,
++                    dr.local + 4 * i * dr.mk.cols,
++                    n * dr.mk.cols,
++                    tok,
++                    ts,
++                    dr.mk.slot,
++                    dr.mk.cache,
++                    dr.msc.stage,
++                    dr.mk.cols,
++                    c.vocab,
++                    vocab_lo,
++                    dr.samp,
++                    dr.msc.send,
++                    gumbel_k_max,
++                    N,
++                );
++                const gathered = if (dr.mk.split) try gatherTopK(e, dr.msc.send, dr.mg, N, gumbel_k_max) else dr.msc.send;
++                try e.ops.markovPickKeyed(e.s, gathered, dr.mk.world, N, gumbel_k_max, dr.samp, i, dr.out + 8 * (i + 1), ts);
++            }
++        } else {
++            var g: MarkovGather = .{ .e = e, .dst = dr.mg };
++            try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
++        }
+         try Probe.check(probe, .markov, S, dr.out);
+         pmark(e, .markov);
+         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
+@@ -1103,6 +1232,97 @@ pub fn chooseKWith(conf: []const f32, kmax: usize, live: usize, drafts: usize, r
+     return best;
+ }
+ 
++/// Exact host-side mirror of the L2 shard-local top-K + cross-rank merge + keyed f64 Gumbel pick
++/// (`tf_ds_markov_topk_kernel` + `tf_ds_markov_pick_keyed_kernel`), used by host unit tests to verify
++/// 2D quarter global-ID mapping (`0,1,3,2` order), `pos = q0 + 1 + step`, tied-logits clamping, and 100% acceptance.
++pub fn hostShardTopK(scores: []const f32, vocab_lo: usize, p: PassSampling, out: *[gumbel_k_max]MarkovCand) void {
++    const ninf = -std.math.inf(f32);
++    for (out) |*c| c.* = .{ .val = ninf, .id = MarkovCand.invalid_id };
++    if (scores.len == 0) return;
++    if (!p.isSampled()) {
++        var have = false;
++        var bv: f32 = ninf;
++        var bi: u32 = MarkovCand.invalid_id;
++        for (scores, 0..) |v, c| {
++            if (std.math.isNan(v)) continue;
++            const gid: u32 = @intCast(vocab_lo + c);
++            if (!have or v > bv or (v == bv and gid < bi)) {
++                bv = v;
++                bi = gid;
++                have = true;
++            }
++        }
++        if (have) out[0] = .{ .val = bv, .id = bi };
++        return;
++    }
++    const k = @max(@as(usize, 1), @min(@as(usize, p.top_k), @min(gumbel_k_max, scores.len)));
++    var n: usize = 0;
++    for (scores, 0..) |v, c| {
++        if (std.math.isNan(v)) continue;
++        const gid: u32 = @intCast(vocab_lo + c);
++        if (n == k and !(v > out[k - 1].val or (v == out[k - 1].val and gid < out[k - 1].id))) continue;
++        var j: usize = if (n < k) n else k - 1;
++        while (j > 0 and (v > out[j - 1].val or (v == out[j - 1].val and gid < out[j - 1].id))) : (j -= 1) {
++            out[j] = out[j - 1];
++        }
++        out[j] = .{ .val = v, .id = gid };
++        if (n < k) n += 1;
++    }
++}
++
++pub fn hostPickKeyed(shards: []const [gumbel_k_max]MarkovCand, p: PassSampling, step: usize) !u32 {
++    if (!p.isSampled()) {
++        var have = false;
++        var bv: f32 = -std.math.inf(f32);
++        var bi: u32 = MarkovCand.invalid_id;
++        for (shards) |sh| {
++            const c = sh[0];
++            if (c.id == MarkovCand.invalid_id or std.math.isNan(c.val)) continue;
++            if (!have or c.val > bv or (c.val == bv and c.id < bi)) {
++                bv = c.val;
++                bi = c.id;
++                have = true;
++            }
++        }
++        return if (have) bi else 0;
++    }
++    const want = @max(@as(usize, 1), @min(@as(usize, p.top_k), gumbel_k_max));
++    var ptrs: [4]usize = @splat(0);
++    var vals: [gumbel_k_max]f32 = undefined;
++    var ids: [gumbel_k_max]i64 = undefined;
++    var got: usize = 0;
++    while (got < want) {
++        var best_w: ?usize = null;
++        var bv: f32 = -std.math.inf(f32);
++        var bi: u32 = MarkovCand.invalid_id;
++        for (shards, 0..) |sh, w| {
++            if (ptrs[w] >= gumbel_k_max) continue;
++            const c = sh[ptrs[w]];
++            if (c.id == MarkovCand.invalid_id or std.math.isNan(c.val)) continue;
++            if (best_w == null or c.val > bv or (c.val == bv and c.id < bi)) {
++                best_w = w;
++                bv = c.val;
++                bi = c.id;
++            }
++        }
++        const bw = best_w orelse break;
++        vals[got] = bv;
++        ids[got] = @intCast(bi);
++        ptrs[bw] += 1;
++        got += 1;
++    }
++    if (got == 0) return 0;
++    const pos: u64 = p.q0 + 1 + @as(u64, step);
++    const chosen = try sampling.sampleCandidates(vals[0..got], ids[0..got], pos, .{
++        .seed = p.seed,
++        .temperature = p.temperature,
++        .top_k = @min(@as(usize, p.top_k), got),
++        .top_p = p.top_p,
++        .min_p = p.min_p,
++    });
++    return @intCast(chosen);
++}
++
+ test "draft depths and pass steps as multi.py takes them" {
+     // 16-row rounds, 5 drafts: 5 alone or beside one other stream, 3 at three or four
+     try std.testing.expectEqual(@as(usize, 5), depth(1, 5, 16));
+@@ -1115,6 +1335,85 @@ test "draft depths and pass steps as multi.py takes them" {
+     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+ }
+ 
++test "L2 2D 0,1,3,2 vocab-quarter shard top-K and keyed Gumbel pick match full-vocab target sampler" {
++    const gpa = std.testing.allocator;
++    const V: usize = 129280;
++    const scores = try gpa.alloc(f32, V);
++    defer gpa.free(scores);
++    for (scores, 0..) |*x, i| {
++        var z: u64 = (@as(u64, i) +% 17) *% 0x9E3779B97F4A7C15;
++        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
++        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
++        x.* = @as(f32, @floatFromInt((z ^ (z >> 31)) >> 50)) / 1024.0 - 8.0;
++    }
++    // Put strong candidates right on all 4 2D quarter boundaries
++    const bnd = [_]usize{ 32383, 32384, 64639, 64640, 97023, 97024, 129279 };
++    for (bnd, 0..) |idx, k| scores[idx] = 15.0 + @as(f32, @floatFromInt(k)) * 0.05;
++
++    // Physical rank -> role g in TF_DS_2D_ORDER=0,1,3,2 using draft2d.quarter
++    var t: @import("prompt2d.zig").Two = undefined;
++    t.hw = .{ 253 * 128, 252 * 128 };
++    const ord = [4]usize{ 0, 1, 3, 2 };
++    var q_lo: [4]usize = undefined;
++    var q_w: [4]usize = undefined;
++    for (ord, 0..) |g, rank| {
++        t.r = g % 2;
++        t.p = g / 2;
++        const q = draft2d.quarter(&t);
++        q_lo[rank] = q[0];
++        q_w[rank] = q[1];
++    }
++    try std.testing.expectEqualSlices(usize, &.{ 0, 64640, 97024, 32384 }, &q_lo);
++
++    const cases = [_]PassSampling{
++        PassSampling.forStream(true, 100, 0.7, 20, 0.95, 0.0, 101, false),
++        PassSampling.forStream(true, 2228, 0.7, 20, 0.95, 0.05, 404, false),
++        PassSampling.forStream(true, 58, 1.2, 56, 0.9, 0.0, 0x7fff_ffff_ffff_ffff, false),
++        PassSampling.forStream(true, 0, 0.0, 20, 0.95, 0.0, 7, false), // greedy fallback
++        PassSampling.forStream(true, 50, 0.7, 20, 0.95, 0.0, 7, true), // grammar-masked fallback
++    };
++    for (cases) |ps| {
++        var shards: [4][gumbel_k_max]MarkovCand = undefined;
++        for (0..4) |r| hostShardTopK(scores[q_lo[r]..][0..q_w[r]], q_lo[r], ps, &shards[r]);
++        // Also reversed rank order to verify permutation invariance
++        const rev = [4][gumbel_k_max]MarkovCand{ shards[3], shards[2], shards[1], shards[0] };
++        for (0..5) |step| {
++            const got = try hostPickKeyed(&shards, ps, step);
++            const got_rev = try hostPickKeyed(&rev, ps, step);
++            try std.testing.expectEqual(got, got_rev);
++            const want: u32 = if (ps.isSampled())
++                @intCast(try sampling.sampleRow(scores, ps.q0 + 1 + step, .{
++                    .seed = ps.seed,
++                    .temperature = ps.temperature,
++                    .top_k = ps.top_k,
++                    .top_p = ps.top_p,
++                    .min_p = ps.min_p,
++                }))
++            else
++                @intCast(sampling.argmax(scores));
++            try std.testing.expectEqual(want, got);
++        }
++    }
++
++    // Tied-logits stress across all 4 quarters: 7 equal peaks + top_p = 0.9999999999999999
++    @memset(scores, -10.0);
++    for (bnd) |idx| scores[idx] = 2.0;
++    const ps_tied = PassSampling.forStream(true, 10, 0.7, 7, 0.9999999999999999, 0.0, 777, false);
++    var tied_shards: [4][gumbel_k_max]MarkovCand = undefined;
++    for (0..4) |r| hostShardTopK(scores[q_lo[r]..][0..q_w[r]], q_lo[r], ps_tied, &tied_shards[r]);
++    for (0..5) |step| {
++        const got = try hostPickKeyed(&tied_shards, ps_tied, step);
++        const want: u32 = @intCast(try sampling.sampleRow(scores, ps_tied.q0 + 1 + step, .{
++            .seed = ps_tied.seed,
++            .temperature = ps_tied.temperature,
++            .top_k = ps_tied.top_k,
++            .top_p = ps_tied.top_p,
++        }));
++        try std.testing.expectEqual(want, got);
++        try std.testing.expect(std.mem.indexOfScalar(usize, &bnd, got) != null);
++    }
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index e738178..c3f9423 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -44,6 +44,86 @@ pub var logits_sha = false;
+ /// The primitives rank 0 sends rank 1 (each frame: kind u8, step u64, its fields little-endian).
+ pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10, rdma_idle = 11 };
+ 
++/// Wire version of `.pass` frames (v2 broadcasts per-stream sampling params for L2 Gumbel-coupled drafting).
++pub const pass_frame_version: u8 = 2;
++
++/// Build a stream's fixed-width `PassSampling` descriptor at pending position `q0 = r.position - 1 = cache_len`.
++pub fn passSamplingFor(gumbel_on: bool, q0: u64, sm: ?lanes.Sampling, has_grammar: bool) draft.PassSampling {
++    const s = sm orelse return .{ .q0 = q0 };
++    return draft.PassSampling.forStream(gumbel_on, q0, s.temperature, s.top_k, s.top_p, s.min_p, s.seed, has_grammar);
++}
++
++/// Encode the versioned `.pass` frame body (after `Wire.begin(..., .pass, ...)`).
++pub fn writePassPayload(
++    w: *Wire,
++    gpa: std.mem.Allocator,
++    tokens: []const i64,
++    q0: []const i64,
++    slots: []const i64,
++    steps: usize,
++    samp: []const draft.PassSampling,
++) !void {
++    const n = tokens.len;
++    if (n == 0 or n > max_streams or q0.len != n or slots.len != n or samp.len != n) return error.BadFrame;
++    try w.int(gpa, u8, pass_frame_version);
++    try w.int(gpa, u32, @intCast(n));
++    try w.int(gpa, u32, @intCast(steps));
++    for (0..n) |i| {
++        try w.int(gpa, i64, tokens[i]);
++        try w.int(gpa, i64, q0[i]);
++        try w.int(gpa, i64, slots[i]);
++        try w.int(gpa, u64, samp[i].seed);
++        try w.int(gpa, u64, @bitCast(samp[i].temperature));
++        try w.int(gpa, u64, @bitCast(samp[i].top_p));
++        try w.int(gpa, u64, @bitCast(samp[i].min_p));
++        try w.int(gpa, u32, samp[i].top_k);
++        try w.int(gpa, u32, samp[i].flags);
++    }
++}
++
++/// Decode and validate the versioned `.pass` frame body on followers.
++pub fn readPassPayload(
++    r: *Reader,
++    tokens: *[max_streams]i64,
++    q0: *[max_streams]i64,
++    slots: *[max_streams]i64,
++    samp: *[max_streams]draft.PassSampling,
++) !struct { n: usize, steps: usize } {
++    const ver = try r.int(u8);
++    if (ver != pass_frame_version) return error.PassFrameVersionMismatch;
++    const n = try r.int(u32);
++    const steps = try r.int(u32);
++    if (n == 0 or n > max_streams or steps == 0 or steps > draft.max_block) return error.BadFrame;
++    for (0..n) |i| {
++        tokens[i] = try r.int(i64);
++        q0[i] = try r.int(i64);
++        slots[i] = try r.int(i64);
++        const seed = try r.int(u64);
++        const temp: f64 = @bitCast(try r.int(u64));
++        const top_p: f64 = @bitCast(try r.int(u64));
++        const min_p: f64 = @bitCast(try r.int(u64));
++        const top_k = try r.int(u32);
++        const flags = try r.int(u32);
++        if (q0[i] < 0) return error.BadFrame;
++        if ((flags & draft.PassSampling.flag_sampled) != 0 and
++            (top_k == 0 or top_k > draft.gumbel_k_max or !(temp > 0.0)))
++        {
++            return error.BadFrame;
++        }
++        samp[i] = .{
++            .seed = seed,
++            .temperature = temp,
++            .top_p = top_p,
++            .min_p = min_p,
++            .q0 = @intCast(q0[i]),
++            .top_k = top_k,
++            .flags = flags,
++        };
++    }
++    if (r.at != r.b.len) return error.BadFrame;
++    return .{ .n = n, .steps = steps };
++}
++
+ /// A frame being written.
+ pub const Wire = struct {
+     buf: std.ArrayList(u8) = .empty,
+@@ -1034,6 +1114,7 @@ pub const Lanes = struct {
+         var tokens: [max_streams]i64 = undefined;
+         var q0: [max_streams]i64 = undefined;
+         var slots: [max_streams]i64 = undefined;
++        var samp: [max_streams]draft.PassSampling = undefined;
+         var depths: [max_streams]usize = undefined;
+         var asked: [max_streams]*Lane = undefined;
+         var n: usize = 0;
+@@ -1049,6 +1130,7 @@ pub const Lanes = struct {
+             tokens[n] = token;
+             q0[n] = @intCast(r.position - 1);
+             slots[n] = @intCast(l.slot);
++            samp[n] = passSamplingFor(draft.gumbel_draft, @intCast(q0[n]), r.stream.sampling, r.stream.grammar != null);
+             depths[n] = @min(r.depth, block);
+             asked[n] = l;
+             steps = @max(steps, depths[n]);
+@@ -1056,17 +1138,11 @@ pub const Lanes = struct {
+         }
+         if (n == 0) return;
+         if (try self.begin(.pass)) {
+-            try self.wire.int(gpa, u32, @intCast(n));
+-            try self.wire.int(gpa, u32, @intCast(steps));
+-            for (0..n) |i| {
+-                try self.wire.int(gpa, i64, tokens[i]);
+-                try self.wire.int(gpa, i64, q0[i]);
+-                try self.wire.int(gpa, i64, slots[i]);
+-            }
++            try writePassPayload(&self.wire, gpa, tokens[0..n], q0[0..n], slots[0..n], steps, samp[0..n]);
+             try self.flush();
+         }
+         const t0 = m.now();
+-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
++        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, samp[0..n]);
+         if (self.prof) |*p| {
+             p.pass += m.now() - t0;
+             p.passes += 1;
+@@ -1379,18 +1455,12 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
+                 }
+             },
+             .pass => {
+-                const n = try r.int(u32);
+-                const steps = try r.int(u32);
+-                if (n == 0 or n > max_streams) return error.BadFrame;
+                 var tokens: [max_streams]i64 = undefined;
+                 var q0: [max_streams]i64 = undefined;
+                 var slots: [max_streams]i64 = undefined;
+-                for (0..n) |i| {
+-                    tokens[i] = try r.int(i64);
+-                    q0[i] = try r.int(i64);
+-                    slots[i] = try r.int(i64);
+-                }
+-                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| refused(err);
++                var samp: [max_streams]draft.PassSampling = undefined;
++                const pf = try readPassPayload(&r, &tokens, &q0, &slots, &samp);
++                m.pass(tokens[0..pf.n], q0[0..pf.n], slots[0..pf.n], pf.steps, samp[0..pf.n]) catch |err| refused(err);
+             },
+             .fill_images => {
+                 const count = try r.int(u32);
+@@ -1717,3 +1787,702 @@ test "L4b-exact verify wire frame carries head_mode and cand_count cleanly" {
+     try r.ids(gpa, &got);
+     try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, got.items);
+ }
++
++test "versioned .pass frame round-trips mixed sampling params and rejects bad versions" {
++    const gpa = std.testing.allocator;
++    const tokens = [_]i64{ 10, 20, 30, 40 };
++    const q0 = [_]i64{ 15, 200, 1024, 9999 };
++    const slots = [_]i64{ 0, 1, 2, 3 };
++    const samp = [_]draft.PassSampling{
++        passSamplingFor(true, 15, null, false), // greedy
++        passSamplingFor(true, 200, .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95, .min_p = 0.05 }, false), // coupled
++        passSamplingFor(true, 1024, .{ .seed = 202, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, true), // grammar-masked -> greedy
++        passSamplingFor(true, 9999, .{ .seed = 303, .temperature = 0.7, .top_k = 65, .top_p = 0.95 }, false), // top_k > K_max -> greedy
++    };
++    try std.testing.expect(!samp[0].isSampled());
++    try std.testing.expect(samp[1].isSampled());
++    try std.testing.expect(!samp[2].isSampled());
++    try std.testing.expect(!samp[3].isSampled());
++    // TF_DS_GUMBEL_DRAFT=0 reverts cleanly to greedy
++    try std.testing.expect(!passSamplingFor(false, 200, .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, false).isSampled());
++
++    var w: Wire = .{};
++    defer w.deinit(gpa);
++    try w.begin(gpa, .pass, 42);
++    try writePassPayload(&w, gpa, &tokens, &q0, &slots, 5, &samp);
++
++    var r: Reader = .{ .b = w.buf.items };
++    try std.testing.expectEqual(@as(u8, @backingInt(Kind.pass)), try r.int(u8));
++    try std.testing.expectEqual(@as(u64, 42), try r.int(u64));
++    var rt: [max_streams]i64 = undefined;
++    var rq: [max_streams]i64 = undefined;
++    var rs: [max_streams]i64 = undefined;
++    var rsm: [max_streams]draft.PassSampling = undefined;
++    const pf = try readPassPayload(&r, &rt, &rq, &rs, &rsm);
++    try std.testing.expectEqual(@as(usize, 4), pf.n);
++    try std.testing.expectEqual(@as(usize, 5), pf.steps);
++    try std.testing.expectEqualSlices(i64, &tokens, rt[0..pf.n]);
++    try std.testing.expectEqualSlices(i64, &q0, rq[0..pf.n]);
++    try std.testing.expectEqualSlices(i64, &slots, rs[0..pf.n]);
++    for (0..pf.n) |i| {
++        try std.testing.expectEqual(samp[i].seed, rsm[i].seed);
++        try std.testing.expectEqual(samp[i].temperature, rsm[i].temperature);
++        try std.testing.expectEqual(samp[i].top_p, rsm[i].top_p);
++        try std.testing.expectEqual(samp[i].min_p, rsm[i].min_p);
++        try std.testing.expectEqual(samp[i].q0, rsm[i].q0);
++        try std.testing.expectEqual(samp[i].top_k, rsm[i].top_k);
++        try std.testing.expectEqual(samp[i].flags, rsm[i].flags);
++    }
++
++    // Wrong version byte (e.g. legacy v1) fails with PassFrameVersionMismatch
++    w.buf.items[9] = 1;
++    var bad_ver: Reader = .{ .b = w.buf.items, .at = 9 };
++    try std.testing.expectError(error.PassFrameVersionMismatch, readPassPayload(&bad_ver, &rt, &rq, &rs, &rsm));
++}
++
++test "L2 fake-backend proof: identical draft/target logits at T=0.7 achieve 100.0% draft acceptance" {
++    const gpa = std.testing.allocator;
++    const V: usize = 1024;
++    // Asymmetric 4-quarter vocab layout in 2D all4 0,1,3,2 order: sum = 257+257+255+255 = 1024
++    const q_lo = [4]usize{ 0, 512, 769, 257 };
++    const q_w = [4]usize{ 257, 257, 255, 255 };
++
++    const CoupledFake = struct {
++        const Self = @This();
++        const FLane = struct {
++            history: std.ArrayList(u32) = .empty,
++            held: [draft.max_block]u32 = undefined,
++            nheld: usize = 0,
++            base: usize = 0,
++            rows: std.ArrayList(u32) = .empty,
++        };
++        gpa: std.mem.Allocator,
++        gumbel_on: bool = true,
++        q0_bias: i64 = 0, // 0 = exact production q0; -1 = negative-control off-by-1 test
++        lanes_map: std.AutoHashMapUnmanaged(*lanes.Stream, FLane) = .empty,
++        drawn: std.ArrayList(u32) = .empty,
++
++        fn deinit(self: *Self) void {
++            var it = self.lanes_map.valueIterator();
++            while (it.next()) |l| {
++                l.history.deinit(self.gpa);
++                l.rows.deinit(self.gpa);
++            }
++            self.lanes_map.deinit(self.gpa);
++            self.drawn.deinit(self.gpa);
++        }
++
++        /// Deterministic history-dependent logits with realistic top-20 spread (equal for target & drafter).
++        fn fillLogits(history: []const u32, out: *[V]f32) void {
++            var h: u64 = 0x243f6a8885a308d3 ^ (@as(u64, history.len) *% 0x9E3779B97F4A7C15);
++            for (history) |tok| {
++                h = (h ^ tok) *% 0xBF58476D1CE4E5B9;
++                h ^= h >> 29;
++            }
++            // Baseline low logits + 24 close competing candidates spread across all 4 vocab quarters
++            @memset(out, -6.0);
++            for (0..24) |k| {
++                var z = h +% (@as(u64, k + 1) *% 0x9E3779B97F4A7C15);
++                z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
++                z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
++                z ^= z >> 31;
++                // Place across all 4 quarters including exact boundaries
++                const q = k % 4;
++                const id = q_lo[q] + @as(usize, @intCast(z % q_w[q]));
++                const val: f32 = 3.0 - @as(f32, @floatFromInt(k)) * 0.08 + @as(f32, @floatFromInt(z & 15)) * 0.01;
++                if (val > out[id]) out[id] = val;
++            }
++        }
++
++        fn backend(self: *Self) be.Backend {
++            return .{ .ptr = self, .vtable = &.{
++                .prefill = prefill,
++                .first = first,
++                .queue = queue,
++                .read = read,
++                .verify = verify,
++                .keep = keep,
++                .draft = draftReq,
++                .release = release,
++            } };
++        }
++
++        fn of(ptr: *anyopaque) *Self {
++            return @ptrCast(@alignCast(ptr));
++        }
++
++        fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const self = of(ptr);
++            const g = try self.lanes_map.getOrPut(self.gpa, s);
++            if (g.found_existing) {
++                g.value_ptr.history.clearRetainingCapacity();
++                g.value_ptr.rows.clearRetainingCapacity();
++                g.value_ptr.nheld = 0;
++            } else g.value_ptr.* = .{};
++            try g.value_ptr.history.appendSlice(self.gpa, s.prompt());
++        }
++
++        fn first(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
++            const self = of(ptr);
++            const l = self.lanes_map.getPtr(s).?;
++            if (position != l.history.items.len) return error.PositionMismatch;
++            var lg: [V]f32 = undefined;
++            fillLogits(l.history.items, &lg);
++            const tok = try draw(&lg, position, s.sampling);
++            try self.drawn.append(self.gpa, tok);
++            return self.drawn.items.len - 1;
++        }
++
++        fn queue(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
++            const self = of(ptr);
++            const l = self.lanes_map.getPtr(s).?;
++            const tok: u32 = switch (feed) {
++                .handle => |h| self.drawn.items[h],
++                .value => |v| v,
++            };
++            try l.history.append(self.gpa, tok);
++            if (position != l.history.items.len) return error.PositionMismatch;
++            var lg: [V]f32 = undefined;
++            fillLogits(l.history.items, &lg);
++            const next = try draw(&lg, position, s.sampling);
++            try self.drawn.append(self.gpa, next);
++            return self.drawn.items.len - 1;
++        }
++
++        fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
++            return of(ptr).drawn.items[handle];
++        }
++
++        fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++            const self = of(ptr);
++            var lg: [V]f32 = undefined;
++            for (windows, out) |w, o| {
++                const l = self.lanes_map.getPtr(w.stream).?;
++                const start: usize = @intCast(w.stream.cache_len);
++                for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
++                l.base = l.history.items.len;
++                l.rows.clearRetainingCapacity();
++                try l.rows.append(self.gpa, w.pending);
++                try l.rows.appendSlice(self.gpa, l.held[0..w.held]);
++                try l.rows.appendSlice(self.gpa, w.tokens);
++                @memcpy(o.drafts, l.rows.items[1..]);
++                for (0..l.rows.items.len) |r| {
++                    l.history.shrinkRetainingCapacity(l.base);
++                    try l.history.appendSlice(self.gpa, l.rows.items[0 .. r + 1]);
++                    fillLogits(l.history.items, &lg);
++                    o.sampled[r] = try draw(&lg, w.positions[r], w.stream.sampling);
++                }
++                l.history.shrinkRetainingCapacity(l.base);
++                try l.history.appendSlice(self.gpa, l.rows.items);
++                l.nheld = 0;
++            }
++        }
++
++        fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++            const self = of(ptr);
++            for (windows, paths) |w, path| {
++                const l = self.lanes_map.getPtr(w.stream).?;
++                l.history.shrinkRetainingCapacity(l.base);
++                for (path) |r| try l.history.append(self.gpa, l.rows.items[r]);
++            }
++        }
++
++        fn draftReq(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++            const self = of(ptr);
++            var lg: [V]f32 = undefined;
++            for (requests) |r| {
++                const l = self.lanes_map.getPtr(r.stream).?;
++                l.nheld = 0;
++                if (r.depth == 0) continue;
++                var guess: std.ArrayList(u32) = .empty;
++                defer guess.deinit(self.gpa);
++                if (r.rows) |path| {
++                    try guess.appendSlice(self.gpa, l.history.items[0..l.base]);
++                    for (path) |row| try guess.append(self.gpa, l.rows.items[row]);
++                } else try guess.appendSlice(self.gpa, l.history.items);
++                if (r.position != guess.items.len + 1) return error.PositionMismatch;
++                const pending: u32 = if (r.rows == null)
++                    switch (r.first.?) {
++                        .handle => |h| self.drawn.items[h],
++                        .value => |v| v,
++                    }
++                else
++                    r.follow[r.follow.len - 1];
++                try guess.append(self.gpa, pending);
++
++                // Exact production q0 = r.position - 1 (= cache_len) and passSamplingFor()
++                const q0_val: u64 = @intCast(@as(i64, @intCast(r.position - 1)) + self.q0_bias);
++                const ps = passSamplingFor(self.gumbel_on, q0_val, r.stream.sampling, r.stream.grammar != null);
++                const k_steps = @min(@as(usize, r.depth), draft.max_block);
++                for (0..k_steps) |j| {
++                    fillLogits(guess.items, &lg);
++                    var shards: [4][draft.gumbel_k_max]draft.MarkovCand = undefined;
++                    for (0..4) |rank| draft.hostShardTopK(lg[q_lo[rank]..][0..q_w[rank]], q_lo[rank], ps, &shards[rank]);
++                    const picked = try draft.hostPickKeyed(&shards, ps, j);
++                    l.held[j] = picked;
++                    try guess.append(self.gpa, picked);
++                }
++                l.nheld = k_steps;
++            }
++        }
++
++        fn release(ptr: *anyopaque, s: *lanes.Stream) void {
++            const self = of(ptr);
++            if (self.lanes_map.fetchRemove(s)) |kv| {
++                var l = kv.value;
++                l.history.deinit(self.gpa);
++                l.rows.deinit(self.gpa);
++            }
++        }
++    };
++
++    const runOne = struct {
++        fn go(alloc: std.mem.Allocator, prompt: []const u32, sm: ?lanes.Sampling, drafts_on: bool, gumbel_on: bool, q0_bias: i64) !struct { emitted: []u32, drafted: u64, accepted: u64 } {
++            var fake: CoupledFake = .{ .gpa = alloc, .gumbel_on = gumbel_on, .q0_bias = q0_bias };
++            defer fake.deinit();
++            var wc: [window_rows]lanes.config.Cost = undefined;
++            for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++            var sc: [16]lanes.config.Cost = undefined;
++            for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++            const facts: lanes.Model = .{
++                .exact_width = window_rows,
++                .gpu_tokens = false,
++                .mtp = true,
++                .speculate = true,
++                .speculate_early = false,
++                .drafts = 5,
++                .window_costs = &wc,
++                .mtp_step_ms = 3.5,
++                .streams_exact = true,
++                .hidden_rows = true,
++                .batch_rows = 16,
++                .max_streams = 4,
++                .shared_costs = &sc,
++                .draft_probabilities = false,
++                .draft_streams = true,
++            };
++            var cfg = try lanes.Config.init(alloc, facts, 16, 15);
++            defer cfg.deinit(alloc);
++            var clk: lanes.fake.FixedClock = .{};
++            var eng = lanes.Engine.init(alloc, &cfg, fake.backend(), clk.clock());
++            defer eng.deinit();
++            var stream = try lanes.Stream.init(alloc, .{
++                .id = "s",
++                .prompt = prompt,
++                .max_new = 30,
++                .sampling = sm,
++                .drafts = drafts_on,
++            });
++            defer stream.deinit(alloc);
++            try eng.addStream(&stream);
++            while (!stream.finished) try eng.step();
++            return .{ .emitted = try alloc.dupe(u32, stream.emitted()), .drafted = eng.drafted, .accepted = eng.accepted };
++        }
++    }.go;
++
++    // 1. Multiple seeds & prompt lengths at T=0.7, top_k=20, top_p=0.95 -> MUST achieve 100.0% draft acceptance!
++    const seeds = [_]u64{ 0, 42, 101, 404, 0x7fff_ffff_ffff_ffff };
++    const prompt_lens = [_]usize{ 3, 17, 64 };
++    for (prompt_lens) |plen| {
++        const prompt = try gpa.alloc(u32, plen);
++        defer gpa.free(prompt);
++        for (prompt, 0..) |*p, idx| p.* = @intCast((idx * 37 + plen) % V);
++        for (seeds) |seed| {
++            const sm: lanes.Sampling = .{ .seed = seed, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
++            const serial = try runOne(gpa, prompt, sm, false, true, 0);
++            defer gpa.free(serial.emitted);
++            const coupled = try runOne(gpa, prompt, sm, true, true, 0);
++            defer gpa.free(coupled.emitted);
++            // Bit-identical target output AND 100.0% draft acceptance!
++            try std.testing.expectEqualSlices(u32, serial.emitted, coupled.emitted);
++            try std.testing.expect(coupled.drafted > 0);
++            try std.testing.expectEqual(coupled.drafted, coupled.accepted);
++        }
++    }
++
++    // 2. Negative controls on seed=101, plen=17:
++    //    (a) gumbel_on=false (TF_DS_GUMBEL_DRAFT=0) yields exact same output with < 100% acceptance.
++    //    (b) off-by-1 key (q0_bias=-1 -> q0 + j instead of q0 + 1 + j) drops acceptance sharply.
++    {
++        var p17: [17]u32 = undefined;
++        for (&p17, 0..) |*p, idx| p.* = @intCast((idx * 37 + 17) % V);
++        const sm: lanes.Sampling = .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
++        const serial = try runOne(gpa, &p17, sm, false, true, 0);
++        defer gpa.free(serial.emitted);
++        const stock_greedy = try runOne(gpa, &p17, sm, true, false, 0);
++        defer gpa.free(stock_greedy.emitted);
++        const off_by_one = try runOne(gpa, &p17, sm, true, true, -1);
++        defer gpa.free(off_by_one.emitted);
++        try std.testing.expectEqualSlices(u32, serial.emitted, stock_greedy.emitted);
++        try std.testing.expectEqualSlices(u32, serial.emitted, off_by_one.emitted);
++        try std.testing.expect(stock_greedy.accepted < stock_greedy.drafted);
++        try std.testing.expect(off_by_one.accepted < off_by_one.drafted);
++    }
++
++    // 3. Mixed concurrent batch: greedy + sampled (T=0.7, k=20) + sampled with min_p + top_k > K_max fallback
++    {
++        var fake: CoupledFake = .{ .gpa = gpa, .gumbel_on = true };
++        defer fake.deinit();
++        var wc: [window_rows]lanes.config.Cost = undefined;
++        for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++        var sc: [24]lanes.config.Cost = undefined;
++        for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++        const facts: lanes.Model = .{
++            .exact_width = window_rows,
++            .gpu_tokens = false,
++            .mtp = true,
++            .speculate = true,
++            .speculate_early = false,
++            .drafts = 5,
++            .window_costs = &wc,
++            .mtp_step_ms = 3.5,
++            .streams_exact = true,
++            .hidden_rows = true,
++            .batch_rows = 24,
++            .max_streams = 4,
++            .shared_costs = &sc,
++            .draft_probabilities = false,
++            .draft_streams = true,
++        };
++        var cfg = try lanes.Config.init(gpa, facts, 24, 23);
++        defer cfg.deinit(gpa);
++        var clk: lanes.fake.FixedClock = .{};
++        var eng = lanes.Engine.init(gpa, &cfg, fake.backend(), clk.clock());
++        defer eng.deinit();
++        const p_a = [_]u32{ 1, 2, 3, 4, 5 };
++        const p_b = [_]u32{ 10, 20, 30, 40, 50, 60 };
++        const p_c = [_]u32{ 7, 14, 21, 28, 35, 42, 49 };
++        var s_greedy = try lanes.Stream.init(gpa, .{ .id = "greedy", .prompt = &p_a, .max_new = 20, .sampling = null, .drafts = true });
++        defer s_greedy.deinit(gpa);
++        var s_sampled = try lanes.Stream.init(gpa, .{ .id = "sampled", .prompt = &p_b, .max_new = 20, .sampling = .{ .seed = 777, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, .drafts = true });
++        defer s_sampled.deinit(gpa);
++        var s_minp = try lanes.Stream.init(gpa, .{ .id = "minp", .prompt = &p_c, .max_new = 20, .sampling = .{ .seed = 888, .temperature = 0.8, .top_k = 24, .top_p = 0.95, .min_p = 0.05 }, .drafts = true });
++        defer s_minp.deinit(gpa);
++        try eng.addStream(&s_greedy);
++        try eng.addStream(&s_sampled);
++        try eng.addStream(&s_minp);
++        while (eng.activeCount() > 0) try eng.step();
++        // Every stream in the mixed batch achieves 100.0% acceptance!
++        try std.testing.expect(s_greedy.drafted > 0 and s_greedy.accepted == s_greedy.drafted);
++        try std.testing.expect(s_sampled.drafted > 0 and s_sampled.accepted == s_sampled.drafted);
++        try std.testing.expect(s_minp.drafted > 0 and s_minp.accepted == s_minp.drafted);
++    }
++}
++
++test "W2-Merge Overlap 4: L3 16-row copy-burst + pass suppression + L4b local top-K + L2 Gumbel resume preserves exact q0+1+j" {
++    const gpa = std.testing.allocator;
++    const V: usize = 1024;
++    const q_lo = [4]usize{ 0, 512, 769, 257 };
++    const q_w = [4]usize{ 257, 257, 255, 255 };
++
++    // Prompt has a 44-token unique pattern [100..143], followed by a 2-token separator, followed by prefix [100..107] (8 tokens = enter_match).
++    // While the stream continues repeating [108..143], SuffixLookup proposes verbatim copies ramping 6 -> 12 -> 16 rows
++    // and suppresses solo DSpark passes (depth=0); once the copy ends at position prompt_len + 36, copy misses and DSpark
++    // resumes in coupled Gumbel mode at exact q0 = cache_len (predicting pos = q0 + 1 + j) with 100.0% acceptance!
++    const prompt_len: usize = 54;
++    var prompt_buf: [prompt_len]u32 = undefined;
++    for (0..44) |i| prompt_buf[i] = @intCast(100 + i);
++    prompt_buf[44] = 900;
++    prompt_buf[45] = 901;
++    for (0..8) |i| prompt_buf[46 + i] = @intCast(100 + i);
++    const copy_stop_pos: usize = prompt_len + 34; // 34 tokens verbatim copy, then stochastic Gumbel tail
++
++    const CombinedFake = struct {
++        const Self = @This();
++        const FLane = struct {
++            history: std.ArrayList(u32) = .empty,
++            held: [draft.max_block]u32 = undefined,
++            nheld: usize = 0,
++            base: usize = 0,
++            rows: std.ArrayList(u32) = .empty,
++        };
++        gpa: std.mem.Allocator,
++        lanes_map: std.AutoHashMapUnmanaged(*lanes.Stream, FLane) = .empty,
++        drawn: std.ArrayList(u32) = .empty,
++        last_samp: draft.PassSampling = .{},
++        max_copy_window_rows: usize = 0,
++        copy_rounds: usize = 0,
++        suppressed_passes: usize = 0,
++        gumbel_passes: usize = 0,
++        gumbel_drafted: usize = 0,
++        gumbel_accepted: usize = 0,
++
++        fn deinit(self: *Self) void {
++            var it = self.lanes_map.valueIterator();
++            while (it.next()) |l| {
++                l.history.deinit(self.gpa);
++                l.rows.deinit(self.gpa);
++            }
++            self.lanes_map.deinit(self.gpa);
++            self.drawn.deinit(self.gpa);
++        }
++
++        fn fillLogits(history: []const u32, out: *[V]f32) void {
++            const next_pos = history.len;
++            @memset(out, -6.0);
++            if (next_pos < copy_stop_pos) {
++                // Strongly peaked verbatim continuation matching prompt_buf[0..44]
++                const tok: usize = 100 + 8 + (next_pos - prompt_len);
++                out[tok] = 20.0;
++                return;
++            }
++            // Multi-candidate stochastic regime across all 4 vocab quarters
++            var h: u64 = 0x517cc1b727220a95 ^ (@as(u64, next_pos) *% 0x9E3779B97F4A7C15);
++            for (history) |tok| {
++                h = (h ^ tok) *% 0xBF58476D1CE4E5B9;
++                h ^= h >> 29;
++            }
++            for (0..24) |k| {
++                var z = h +% (@as(u64, k + 1) *% 0x9E3779B97F4A7C15);
++                z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
++                z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
++                z ^= z >> 31;
++                const q = k % 4;
++                const id = q_lo[q] + @as(usize, @intCast(z % q_w[q]));
++                const val: f32 = 3.0 - @as(f32, @floatFromInt(k)) * 0.08 + @as(f32, @floatFromInt(z & 15)) * 0.01;
++                if (val > out[id]) out[id] = val;
++            }
++        }
++
++        fn backend(self: *Self) be.Backend {
++            return .{ .ptr = self, .vtable = &.{
++                .prefill = prefill,
++                .first = first,
++                .queue = queue,
++                .read = read,
++                .verify = verify,
++                .keep = keep,
++                .draft = draftReq,
++                .release = release,
++            } };
++        }
++
++        fn of(ptr: *anyopaque) *Self {
++            return @ptrCast(@alignCast(ptr));
++        }
++
++        fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const self = of(ptr);
++            const g = try self.lanes_map.getOrPut(self.gpa, s);
++            if (g.found_existing) {
++                g.value_ptr.history.clearRetainingCapacity();
++                g.value_ptr.rows.clearRetainingCapacity();
++                g.value_ptr.nheld = 0;
++            } else g.value_ptr.* = .{};
++            try g.value_ptr.history.appendSlice(self.gpa, s.prompt());
++        }
++
++        fn first(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
++            const self = of(ptr);
++            const l = self.lanes_map.getPtr(s).?;
++            if (position != l.history.items.len) return error.PositionMismatch;
++            var lg: [V]f32 = undefined;
++            fillLogits(l.history.items, &lg);
++            const tok = try draw(&lg, position, s.sampling);
++            try self.drawn.append(self.gpa, tok);
++            return self.drawn.items.len - 1;
++        }
++
++        fn queue(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
++            const self = of(ptr);
++            const l = self.lanes_map.getPtr(s).?;
++            const tok: u32 = switch (feed) {
++                .handle => |h| self.drawn.items[h],
++                .value => |v| v,
++            };
++            try l.history.append(self.gpa, tok);
++            if (position != l.history.items.len) return error.PositionMismatch;
++            var lg: [V]f32 = undefined;
++            fillLogits(l.history.items, &lg);
++            const next = try draw(&lg, position, s.sampling);
++            try self.drawn.append(self.gpa, next);
++            return self.drawn.items.len - 1;
++        }
++
++        fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
++            return of(ptr).drawn.items[handle];
++        }
++
++        fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++            const self = of(ptr);
++            var lg: [V]f32 = undefined;
++            for (windows, out) |w, o| {
++                // Enforce exact production row_limit & L4b-exact local top-K eligibility (R <= 16 solo copy, top_k+8 <= 64)
++                const row_limit: usize = if (w.copy and windows.len == 1 and w.masks.len == 0 and w.held == 0) max_copy_rows else window_rows;
++                if (w.rows() > row_limit) return error.WindowTooWide;
++                if (w.copy) {
++                    self.copy_rounds += 1;
++                    self.max_copy_window_rows = @max(self.max_copy_window_rows, w.rows());
++                }
++                const l = self.lanes_map.getPtr(w.stream).?;
++                const start: usize = @intCast(w.stream.cache_len);
++                for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
++                l.base = l.history.items.len;
++                l.rows.clearRetainingCapacity();
++                try l.rows.append(self.gpa, w.pending);
++                try l.rows.appendSlice(self.gpa, l.held[0..w.held]);
++                try l.rows.appendSlice(self.gpa, w.tokens);
++                @memcpy(o.drafts, l.rows.items[1..]);
++                for (0..l.rows.items.len) |r| {
++                    l.history.shrinkRetainingCapacity(l.base);
++                    try l.history.appendSlice(self.gpa, l.rows.items[0 .. r + 1]);
++                    fillLogits(l.history.items, &lg);
++                    // Simulate L4b-exact top_k_local candidate selection -> drawCandidates
++                    if (w.stream.sampling) |sm| {
++                        const smp: sampling.Sampling = .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p };
++                        const cc = sampling.candidateCount(V, smp);
++                        try std.testing.expect(cc <= sampling.max_candidates);
++                        var cvals: [sampling.max_candidates]f32 = undefined;
++                        var cids: [sampling.max_candidates]i64 = undefined;
++                        const got_c = sampling.topCandidates(&lg, cc, cvals[0..cc], cids[0..cc]);
++                        try std.testing.expectEqual(cc, got_c);
++                        o.sampled[r] = try drawCandidates(cvals[0..got_c], cids[0..got_c], V, w.positions[r], w.stream.sampling);
++                    } else {
++                        o.sampled[r] = try draw(&lg, w.positions[r], null);
++                    }
++                }
++                if (!w.copy and w.held > 0) {
++                    self.gumbel_drafted += w.held;
++                    for (0..w.held) |j| {
++                        if (o.sampled[j] == o.drafts[j]) self.gumbel_accepted += 1 else break;
++                    }
++                }
++                l.history.shrinkRetainingCapacity(l.base);
++                try l.history.appendSlice(self.gpa, l.rows.items);
++                l.nheld = 0;
++            }
++        }
++
++        fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++            const self = of(ptr);
++            for (windows, paths) |w, path| {
++                const l = self.lanes_map.getPtr(w.stream).?;
++                l.history.shrinkRetainingCapacity(l.base);
++                for (path) |r| try l.history.append(self.gpa, l.rows.items[r]);
++            }
++        }
++
++        fn draftReq(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++            const self = of(ptr);
++            var lg: [V]f32 = undefined;
++            for (requests) |r| {
++                const l = self.lanes_map.getPtr(r.stream).?;
++                l.nheld = 0;
++                if (r.depth == 0) {
++                    // Suppressed solo copy pass: dr.samp (`last_samp`) must remain untouched
++                    self.suppressed_passes += 1;
++                    continue;
++                }
++                self.gumbel_passes += 1;
++                var guess: std.ArrayList(u32) = .empty;
++                defer guess.deinit(self.gpa);
++                if (r.rows) |path| {
++                    try guess.appendSlice(self.gpa, l.history.items[0..l.base]);
++                    for (path) |row| try guess.append(self.gpa, l.rows.items[row]);
++                } else try guess.appendSlice(self.gpa, l.history.items);
++                if (r.position != guess.items.len + 1) return error.PositionMismatch;
++                const pending: u32 = if (r.rows == null)
++                    switch (r.first.?) {
++                        .handle => |h| self.drawn.items[h],
++                        .value => |v| v,
++                    }
++                else
++                    r.follow[r.follow.len - 1];
++                try guess.append(self.gpa, pending);
++
++                const q0_val: u64 = r.position - 1;
++                const ps = passSamplingFor(true, q0_val, r.stream.sampling, r.stream.grammar != null);
++                self.last_samp = ps;
++                const k_steps = @min(@as(usize, r.depth), draft.max_block);
++                for (0..k_steps) |j| {
++                    fillLogits(guess.items, &lg);
++                    var shards: [4][draft.gumbel_k_max]draft.MarkovCand = undefined;
++                    for (0..4) |rank| draft.hostShardTopK(lg[q_lo[rank]..][0..q_w[rank]], q_lo[rank], ps, &shards[rank]);
++                    const picked = try draft.hostPickKeyed(&shards, ps, j);
++                    l.held[j] = picked;
++                    try guess.append(self.gpa, picked);
++                }
++                l.nheld = k_steps;
++            }
++        }
++
++        fn release(ptr: *anyopaque, s: *lanes.Stream) void {
++            const self = of(ptr);
++            if (self.lanes_map.fetchRemove(s)) |kv| {
++                var l = kv.value;
++                l.history.deinit(self.gpa);
++                l.rows.deinit(self.gpa);
++            }
++        }
++    };
++
++    const sm: lanes.Sampling = .{ .seed = 2026, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
++    var wc: [window_rows]lanes.config.Cost = undefined;
++    for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++    var sc: [16]lanes.config.Cost = undefined;
++    for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
++    const facts: lanes.Model = .{
++        .exact_width = window_rows,
++        .copy_width = max_copy_rows,
++        .suppress_copy_pass = true,
++        .gpu_tokens = false,
++        .mtp = true,
++        .speculate = true,
++        .speculate_early = false,
++        .drafts = 5,
++        .window_costs = &wc,
++        .mtp_step_ms = 3.5,
++        .streams_exact = true,
++        .hidden_rows = true,
++        .batch_rows = 16,
++        .max_streams = 4,
++        .shared_costs = &sc,
++        .draft_probabilities = false,
++        .draft_streams = true,
++    };
++
++    // Serial baseline (no drafts, no copy)
++    var fake_serial: CombinedFake = .{ .gpa = gpa };
++    defer fake_serial.deinit();
++    var cfg_s = try lanes.Config.init(gpa, facts, 16, 15);
++    defer cfg_s.deinit(gpa);
++    var clk_s: lanes.fake.FixedClock = .{};
++    var eng_s = lanes.Engine.init(gpa, &cfg_s, fake_serial.backend(), clk_s.clock());
++    defer eng_s.deinit();
++    var s_serial = try lanes.Stream.init(gpa, .{ .id = "serial", .prompt = &prompt_buf, .max_new = 60, .sampling = sm, .drafts = false });
++    defer s_serial.deinit(gpa);
++    try eng_s.addStream(&s_serial);
++    while (!s_serial.finished) try eng_s.step();
++
++    // Combined L3 (16-row copy + suppress) + L4b-exact (topk_local) + L2 (Gumbel resume)
++    var fake_all: CombinedFake = .{ .gpa = gpa };
++    defer fake_all.deinit();
++    var cfg_a = try lanes.Config.init(gpa, facts, 16, 15);
++    defer cfg_a.deinit(gpa);
++    var clk_a: lanes.fake.FixedClock = .{};
++    var eng_a = lanes.Engine.init(gpa, &cfg_a, fake_all.backend(), clk_a.clock());
++    defer eng_a.deinit();
++    var lookup = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 });
++    defer lookup.deinit();
++    var s_all = try lanes.Stream.init(gpa, .{
++        .id = "combined",
++        .prompt = &prompt_buf,
++        .max_new = 60,
++        .sampling = sm,
++        .drafts = true,
++        .proposer = lookup.proposer(),
++    });
++    defer s_all.deinit(gpa);
++    try eng_a.addStream(&s_all);
++    while (!s_all.finished) try eng_a.step();
++
++    // Exact bit-identical output + copy burst ramp > 6 + suppressed pass + 100% Gumbel resume acceptance
++    try std.testing.expectEqualSlices(u32, s_serial.emitted(), s_all.emitted());
++    try std.testing.expect(fake_all.copy_rounds >= 3);
++    try std.testing.expect(fake_all.max_copy_window_rows > window_rows);
++    try std.testing.expect(fake_all.max_copy_window_rows <= max_copy_rows);
++    try std.testing.expect(fake_all.suppressed_passes > 0);
++    try std.testing.expect(fake_all.gumbel_passes > 0);
++    try std.testing.expect(fake_all.gumbel_drafted > 0);
++    try std.testing.expectEqual(fake_all.gumbel_drafted, fake_all.gumbel_accepted);
++}
+diff --git a/zig/src/families/dsv41/layer_main.zig b/zig/src/families/dsv41/layer_main.zig
+index 80e8f85..31cbd19 100644
+--- a/zig/src/families/dsv41/layer_main.zig
++++ b/zig/src/families/dsv41/layer_main.zig
+@@ -762,7 +762,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
+                 }
+             }
+             var dc: DraftCheck = .{ .run = run, .call = bp.call, .layers = c.layers, .after = bp.call, .vis = vis[0..nv] };
+-            dr.pass(eng, ch, &pool, tok, q0, sl, steps, .{ .ctx = &dc, .at = DraftCheck.at }) catch |err| {
++            dr.pass(eng, ch, &pool, tok, q0, sl, steps, null, .{ .ctx = &dc, .at = DraftCheck.at }) catch |err| {
+                 if (err == error.DraftMismatch) return false;
+                 try w_out.print("{{\"rank\": {d}, \"round\": {d}, \"draft_call\": {d}, \"error\": \"{s}\"}}\n", .{ run.rank, k, bp.call, @errorName(err) });
+                 try w_out.flush();
+@@ -1248,7 +1248,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
+                 }
+             }
+             var dc: DraftCheck = .{ .run = run, .call = bp.call, .layers = c.layers, .after = bp.call, .vis = vis[0..nv] };
+-            dr.pass(eng, ch, &pool, tok[0..nd], q0[0..nd], sl[0..nd], steps, .{ .ctx = &dc, .at = DraftCheck.at }) catch |err| {
++            dr.pass(eng, ch, &pool, tok[0..nd], q0[0..nd], sl[0..nd], steps, null, .{ .ctx = &dc, .at = DraftCheck.at }) catch |err| {
+                 if (err == error.DraftMismatch) return false;
+                 try w_out.print("{{\"rank\": {d}, \"draft_call\": {d}, \"error\": \"{s}\"}}\n", .{ run.rank, bp.call, @errorName(err) });
+                 try w_out.flush();
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 63624e9..9421c37 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -410,6 +410,7 @@ pub const Model = struct {
+                 m.two.?.rings = &m.rdma_rings.?;
+             }
+         }
++        try agreeGumbelDraft(d, &m.comm, m.stream);
+         logPdlControls(m.comm.rank);
+         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+         m.eng.round_rows = o.round_rows;
+@@ -1162,15 +1163,45 @@ pub const Model = struct {
+ 
+     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
+     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
+-    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
++    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, pass_sampling: ?[]const draft.PassSampling) !void {
+         if (m.dr == null) return error.NoDrafter;
+         const dr = &m.dr.?;
+         const pool = &m.dpool.?;
+         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+-        try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
++        try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, pass_sampling, null);
+     }
+ };
+ 
++/// TF_DS_GUMBEL_DRAFT (default 1; 0 reverts to stock greedy DSpark): agreed across all ranks at startup so no rank
++/// captures a mismatched Markov collective or pass graph.
++fn agreeGumbelDraft(d: *const cuda.Driver, comm: *const comm_mod.Comm, stream: cuda.Stream) !void {
++    const want = draft.gumbelDraftEnv();
++    if (comm.world <= 1) {
++        draft.gumbel_draft = want;
++        return;
++    }
++    const w = comm.world;
++    var dev = try cuda.DeviceBuffer.alloc(d, (1 + w) * 4);
++    defer dev.free();
++    const mine: u32 = @intFromBool(want);
++    try dev.upload(0, std.mem.asBytes(&mine));
++    try comm.allGather(dev.ptr, dev.ptr + 4, 1, .u32, stream);
++    try stream.synchronize();
++    var all: [8]u32 = undefined;
++    if (w > all.len) return error.WorldTooLarge;
++    try dev.download(4, std.mem.sliceAsBytes(all[0..w]));
++    var on: usize = 0;
++    for (all[0..w]) |x| on += x;
++    if (on != 0 and on != w) {
++        std.log.err("TF_DS_GUMBEL_DRAFT: enabled on {d} of {d} ranks (this one: {s}); start every rank with the same value", .{ on, w, if (want) "1" else "0" });
++        return error.GumbelDraftMismatch;
++    }
++    draft.gumbel_draft = on == w;
++    if (comm.rank == 0) {
++        std.log.info("TF_DS_GUMBEL_DRAFT={d}: keyed Gumbel-coupled DSpark drafting {s} (K_max={d}) on all {d} ranks", .{ @intFromBool(draft.gumbel_draft), if (draft.gumbel_draft) "enabled" else "disabled (stock greedy)", draft.gumbel_k_max, w });
++    }
++}
++
+ test "L1a Guardrail 1: TF_DS_PF_SUPER parser caps multiplier at 1 or 2" {
+     try std.testing.expectEqual(@as(usize, 1), try parseSuperMult("1"));
+     try std.testing.expectEqual(@as(usize, 2), try parseSuperMult("2"));
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index ebc2c4a..5fa9a8a 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -49,6 +49,8 @@ pub const Ops = struct {
+     rest_group: cuda.Function,
+     remap_picks: cuda.Function,
+     assemble_rest: cuda.Function,
++    markov_topk: cuda.Function,
++    markov_pick_keyed: cuda.Function,
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+@@ -88,6 +90,8 @@ pub const Ops = struct {
+             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
+             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
+             .assemble_rest = try fm.function("tf_ds_assemble_rest_kernel"),
++            .markov_topk = try fm.function("tf_ds_markov_topk_kernel"),
++            .markov_pick_keyed = try fm.function("tf_ds_markov_pick_keyed_kernel"),
+         };
+     }
+ 
+@@ -430,6 +434,72 @@ pub const Ops = struct {
+         try go(o.gpu_clock, s, 1, 32, &a);
+     }
+ 
++    /// L2: shard-local exact top-K over Markov-biased draft logits (lg + bias_fp16) in (score desc, global_id asc) order.
++    pub fn markovTopK(
++        o: *const Ops,
++        s: cuda.Stream,
++        lg: u64,
++        l_row: usize,
++        tok: u64,
++        t_stride: usize,
++        slot_tbl: u64,
++        cache: u64,
++        stage: u64,
++        cols: usize,
++        vocab: usize,
++        vocab_lo: usize,
++        params: u64,
++        send: u64,
++        k_max: usize,
++        rows: usize,
++    ) !void {
++        if (rows == 0) return;
++        if (k_max == 0 or k_max > 64 or k_max % 2 != 0) return error.BadTopK;
++        var a: cuda.Args = .{};
++        a.add(lg);
++        a.add(@as(u64, l_row));
++        a.add(tok);
++        a.add(@as(c_int, @intCast(t_stride)));
++        a.add(slot_tbl);
++        a.add(cache);
++        a.add(stage);
++        a.add(@as(c_int, @intCast(cols)));
++        a.add(@as(c_int, @intCast(vocab)));
++        a.add(@as(c_int, @intCast(vocab_lo)));
++        a.add(params);
++        a.add(send);
++        a.add(@as(c_int, @intCast(k_max)));
++        try go(o.markov_topk, s, rows, 1024, &a);
++    }
++
++    /// L2: merge gathered [world, rows, k_max] candidates across ranks and pick next Markov token with f64 keyed Gumbel.
++    pub fn markovPickKeyed(
++        o: *const Ops,
++        s: cuda.Stream,
++        mg: u64,
++        world: usize,
++        rows: usize,
++        k_max: usize,
++        params: u64,
++        step: usize,
++        out: u64,
++        o_stride: usize,
++    ) !void {
++        if (rows == 0) return;
++        if (world == 0 or world > 4) return error.UnsupportedWorld;
++        if (k_max == 0 or k_max > 64 or k_max % 2 != 0) return error.BadTopK;
++        var a: cuda.Args = .{};
++        a.add(mg);
++        a.add(@as(c_int, @intCast(world)));
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(k_max)));
++        a.add(params);
++        a.add(@as(c_int, @intCast(step)));
++        a.add(out);
++        a.add(@as(c_int, @intCast(o_stride)));
++        try go(o.markov_pick_keyed, s, rows, 64, &a);
++    }
++
+     /// dst row i = src row idx[i] (int64 indices, rows of `bytes` bytes); an index outside [0, src_rows) sets the
+     /// caller's zeroed uint32 flag `invalid` and leaves that row as it was.
+     pub fn gatherRows(o: *const Ops, s: cuda.Stream, src: u64, src_rows: usize, idx: u64, dst: u64, bytes: usize, rows: usize, invalid: u64) !void {
+diff --git a/zig/src/families/dsv41/sampling.zig b/zig/src/families/dsv41/sampling.zig
+index 7691a49..aeac0b4 100644
+--- a/zig/src/families/dsv41/sampling.zig
++++ b/zig/src/families/dsv41/sampling.zig
+@@ -143,7 +143,7 @@ pub fn sampleCandidates(values: []const f32, ids: []const i64, position: u64, s:
+             acc += probs[j];
+             if (acc < s.top_p) below += 1;
+         }
+-        const keep = below + 1;
++        const keep = @min(k, below + 1);
+         for (keep..k) |j| score[j] = -std.math.inf(f64);
+     }
+     if (s.min_p > 0.0) {
+@@ -182,3 +182,30 @@ test "top candidates by value, then id" {
+     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 2 }, &ids);
+     try std.testing.expectEqualSlices(f32, &.{ 5, 5, 5, 3 }, &v);
+ }
++
++test "tied logits (>= 7 equal) clamp nucleus prefix to k without overrun" {
++    // Red Gate 1 counterexample: 7 equal logits with top_p = 0.9999999999999999 give 7 * (1/7) = 0.9999999999999998 < top_p.
++    // Clamping keep = min(k, below + 1) prevents reversed range for (keep..k) and buffer overrun.
++    const top_p_edge: f64 = 0.9999999999999999;
++    var row7: [64]f32 = @splat(-10.0);
++    for (0..7) |i| row7[i] = 1.0;
++    for ([_]u64{ 0, 1, 7, 101, 404, 0x7fff_ffff_ffff_ffff }) |seed| {
++        for ([_]u64{ 0, 1, 17, 1000 }) |pos| {
++            const tok = try sampleRow(&row7, pos, .{ .seed = seed, .temperature = 0.7, .top_k = 7, .top_p = top_p_edge });
++            try std.testing.expect(tok >= 0 and tok < 7);
++        }
++    }
++    // Larger tied sets (16, 20, 56 tied logits out of 128)
++    for ([_]usize{ 7, 16, 20, 56 }) |k| {
++        var row: [128]f32 = @splat(-5.0);
++        for (0..k + 12) |i| row[i] = 2.5;
++        const tok = try sampleRow(&row, 99, .{ .seed = 12345, .temperature = 0.7, .top_k = k, .top_p = top_p_edge });
++        try std.testing.expect(tok >= 0 and tok < @as(i64, @intCast(k)));
++        // Exact agreement with topCandidates + sampleCandidates
++        var vals: [max_candidates]f32 = undefined;
++        var ids: [max_candidates]i64 = undefined;
++        const w = topCandidates(&row, k + margin, &vals, &ids);
++        const tok2 = try sampleCandidates(vals[0..w], ids[0..w], 99, .{ .seed = 12345, .temperature = 0.7, .top_k = k, .top_p = top_p_edge });
++        try std.testing.expectEqual(tok, tok2);
++    }
++}

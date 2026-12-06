@@ -1,0 +1,2928 @@
+From dcb04b6b065a748ea026ddd5d84687aa2c044641 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 11:51:04 +0500
+Subject: [PATCH 55/57] dsv41 decode L3 copy L4a RDMA L4b topK L4c GPU
+
+W2B-Decode (from 6c1de76, cleanly integrated on W2A at ebcb089):
+- L3 (TF_DS_COPY_ROWS=16, TF_DS_COPY_SUPPRESS=1): 16-row solo copy ramp (6->12->16, reset to 6 on mismatch), single-probe CachedCopy, solo DSpark pass suppression on cached copy hits.
+- L4a (TF_DS_MARKOV_RDMA=1): ring2d.Rings.allGatherOrdered + prompt2d.Two.allGather4 routing 2D TP4 MarkovGather over all4 RDMA in NCCL rank order (0,1,3,2).
+- L4b-exact (TF_DS_HEAD_LOCAL_TOPK=1): exact local argmax and local radix-select top-K (K<=64) on each rank's lm_head shard before all4 gather, with lockstep all-rank NaN/tie fallback.
+- L4c (TF_DS_DECODE_ENGRAM_GPU=1, TF_DS_ENGRAM_MEM_MIB=1024, TF_DS_MOE_SPLIT_SHARED=1): decode-only double-buffered pinned host staging fenced by per-slot CUDA events + tf_dse_decode_split_kernel + 8-way RAM LRU cache + scatter AIO; split MoE dec_gu/dec_dn at R>8 into shared-only r2/4/8 (PDL) + routed-only RG=1 (.pdl=false).
+---
+ zig/kernels/cuda/dsv41/engram.cu        |  13 +
+ zig/kernels/cuda/dsv41/native.cu        | 201 +++++++----
+ zig/kernels/cuda/dsv41_ops.cu           | 251 ++++++++++++++
+ zig/src/core/lanes/backend.zig          |   1 +
+ zig/src/core/lanes/config.zig           |  11 +-
+ zig/src/core/lanes/depth.zig            |   3 +-
+ zig/src/core/lanes/engine.zig           |  22 +-
+ zig/src/core/lanes/engine_test.zig      | 422 ++++++++++++++++++++++++
+ zig/src/core/lanes/stream.zig           |  34 +-
+ zig/src/core/lanes/windows.zig          |  96 +++++-
+ zig/src/families/dsv41/draft.zig        |   8 +
+ zig/src/families/dsv41/engram_aio.zig   | 108 ++++++
+ zig/src/families/dsv41/engram_cache.zig | 172 ++++++++++
+ zig/src/families/dsv41/engram_gpu.zig   |  21 +-
+ zig/src/families/dsv41/lanes.zig        | 171 ++++++++--
+ zig/src/families/dsv41/model.zig        |  92 +++++-
+ zig/src/families/dsv41/mx.zig           |  47 ++-
+ zig/src/families/dsv41/ops.zig          |  67 ++++
+ zig/src/families/dsv41/prompt.zig       | 133 ++++++++
+ zig/src/families/dsv41/prompt2d.zig     |   7 +
+ zig/src/families/dsv41/ring2d.zig       |  55 +++
+ zig/src/families/dsv41/round.zig        | 167 +++++++++-
+ 22 files changed, 1978 insertions(+), 124 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41/engram.cu b/zig/kernels/cuda/dsv41/engram.cu
+index 8514de8..1185594 100644
+--- a/zig/kernels/cuda/dsv41/engram.cu
++++ b/zig/kernels/cuda/dsv41/engram.cu
+@@ -44,3 +44,16 @@ extern "C" __global__ void tf_dse_decode_kernel(const uint8_t* __restrict__ rec,
+     const float x = __fmul_rn(tf_dse_e4m3(src[v]), tf_dse_pow2((int)src[dim + v / 32] - 127));
+     out[i] = tf_dse_bf16(x);
+ }
++
++// L4c: decode split FP8 weights `w` [m, dim] and E8M0 scales `s` [m, dim / 32] into bf16 `out` [m, dim] (0-ULP vs CPU decodeRow).
++extern "C" __global__ void tf_dse_decode_split_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ s,
++                                                      uint16_t* __restrict__ out, int m, int dim) {
++    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    const long long n = (long long)m * dim;
++    if (i >= n) return;
++    const long long row = i / dim;
++    const int v = (int)(i % dim);
++    const int sb = dim >> 5;
++    const float x = __fmul_rn(tf_dse_e4m3(w[i]), tf_dse_pow2((int)s[row * sb + (v >> 5)] - 127));
++    out[i] = tf_dse_bf16(x);
++}
+diff --git a/zig/kernels/cuda/dsv41/native.cu b/zig/kernels/cuda/dsv41/native.cu
+index f015d24..73665f7 100644
+--- a/zig/kernels/cuda/dsv41/native.cu
++++ b/zig/kernels/cuda/dsv41/native.cu
+@@ -2553,7 +2553,9 @@ __device__ __forceinline__ void dec_dense(const DecArgs& a, int bx) {
+ // tile's gate (w1) and up (w3) on warps of their own (warp w: tile w / (2 splits), matrix w / splits % 2, chunk
+ // w % splits), the tile's partials summed in chunk order, then the epilogue on the gate's lead warp. An expert's
+ // entries go in passes of 8 RG.
+-template <int RG>
++// MODE: 0 = all active experts (legacy), 1 = routed-only (skips e == a.shared, compile-time fp8=false),
++//       2 = shared-only (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false).
++template <int RG, int MODE = 0>
+ __device__ __forceinline__ void dec_gu(const GuArgs& a) {
+     // (no launch_dependents: the next kernel may be any of the round's, programmatic or not, and some of those
+     // complete without waiting for their predecessor, which would let a later kernel overtake this one; only
+@@ -2562,49 +2564,87 @@ __device__ __forceinline__ void dec_gu(const GuArgs& a) {
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     const int wb = dec::warpBytes<dec::kRbG, dec::kNsG>(1, RG);
+     const int ks = a.splits, per_tile = 2 * ks;
+-    // the experts in reverse id order: the shared expert (the last id, the L2 prefetch's) first
+-    const int na = a.nact[0];
+-    // Track C (docs/UNIFIED-DECODE-IMPROVEMENTS.md, TF_DS_EXPERT_EXIT=1): the grid's rows past the active experts
+-    // (it is sized min(experts, rows x slots) on the host, which cannot see the count) leave at once, the whole CTA
+-    // together (no barrier is entered, nothing is written, no other CTA waits on them)
+-    if (a.early_exit && int(blockIdx.y) >= na) return;
+-    const bool live = int(blockIdx.y) < na;
+-    const int e = live ? a.act[na - 1 - blockIdx.y] : 0;
++    bool live = false;
++    int e = 0;
++    int base = 0, all = 0;
++    if constexpr (MODE == 2) {
++        if (a.shared < 0) return;
++        e = a.shared;
++        base = a.off[e];
++        all = a.off[e + 1] - base;
++        if (all <= 0) return;
++        live = true;
++    } else {
++        // the experts in reverse id order: the shared expert (the last id, the L2 prefetch's) first
++        const int na = a.nact[0];
++        // Track C (docs/UNIFIED-DECODE-IMPROVEMENTS.md, TF_DS_EXPERT_EXIT=1): the grid's rows past the active experts
++        // (it is sized min(experts, rows x slots) on the host, which cannot see the count) leave at once, the whole CTA
++        // together (no barrier is entered, nothing is written, no other CTA waits on them)
++        if (a.early_exit && int(blockIdx.y) >= na) return;
++        live = int(blockIdx.y) < na;
++        e = live ? a.act[na - 1 - blockIdx.y] : 0;
++        if constexpr (MODE == 1) {
++            // Explicit e == a.shared split: shared expert is computed by the dedicated shared-only launch.
++            if (live && e == a.shared) return;
++        }
++        base = live ? a.off[e] : 0;
++        all = live ? a.off[e + 1] - base : 0;
++    }
+     const int tiles_cta = (blockDim.x >> 5) / per_tile;
+     const int n0 = (blockIdx.x * tiles_cta + warp / per_tile) * 16;
+     const int mat = warp / ks % 2, ch = warp % ks;
+     const int ncols = a.n_tiles * 32;
+     bool on = live && n0 < ncols;
+     if (on && a.owner && n0 / 32 >= a.n_tiles - a.rest_tiles && a.owner[e] == 0) on = false;
+-    const bool fp8 = e == a.shared;
+-    const int base = live ? a.off[e] : 0, all = live ? a.off[e + 1] - base : 0;
++    const bool fp8 = (MODE == 2) ? true : ((MODE == 1) ? false : (e == a.shared));
+     const uint8_t* w[1] = {reinterpret_cast<const uint8_t*>(mat ? a.w3[e] : a.w1[e])};
+     const uint8_t* ws[1] = {reinterpret_cast<const uint8_t*>(mat ? a.s3[e] : a.s1[e])};
+-    const bool nv = a.fmt == 2 && !fp8;
++    const bool nv = (MODE == 2) ? false : (a.fmt == 2 && !fp8);
+     const float ag = nv && live ? a.a1[e] : 1.f, au = nv && live ? a.a3[e] : 1.f;
+     for (int p0 = 0; p0 < max(all, 1); p0 += 8 * RG) {
+         const int cnt = on ? min(8 * RG, all - p0) : 0;
+         auto rows_of = [&](int i) { return a.erow[base + p0 + i]; };
+         float acc[1][RG][4];
+         int lo = 0, hi = 0, sst = 1;
+-        if (nv) {
+-            const int64_t rb = dec::rowBytes<3>(a.D);
+-            if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+-            auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
+-            dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+-                                reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
+-        } else if (fp8) {
++        if constexpr (MODE == 2) {
+             const int64_t rb = dec::rowBytes<0>(a.D);
+             if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+             dec::core<dec::kRbG, dec::kNsG, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                 dsm + warp * wb, acc);
++        } else if constexpr (MODE == 1) {
++            if (nv) {
++                const int64_t rb = dec::rowBytes<3>(a.D);
++                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
++                auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
++                dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
++                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
++            } else {
++                const int64_t rb = dec::rowBytes<1>(a.D);
++                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
++                dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            }
+         } else {
+-            const int64_t rb = dec::rowBytes<1>(a.D);
+-            if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+-            dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+-                                dsm + warp * wb, acc);
++            if (nv) {
++                const int64_t rb = dec::rowBytes<3>(a.D);
++                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
++                auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
++                dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
++                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
++            } else if (fp8) {
++                const int64_t rb = dec::rowBytes<0>(a.D);
++                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
++                dec::core<dec::kRbG, dec::kNsG, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            } else {
++                const int64_t rb = dec::rowBytes<1>(a.D);
++                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
++                dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            }
+         }
+         // every warp's partials into its region, then the tile's lead warp (matrix 0, chunk 0) sums each matrix's
++        // row-group by row-group (preserves exact w2=0..ks-1 FP32 sum order while keeping only 8 live epilogue regs).
+         float* mine = reinterpret_cast<float*>(dsm + warp * wb);
+ #pragma unroll
+         for (int r = 0; r < RG; r++)
+@@ -2612,37 +2652,38 @@ __device__ __forceinline__ void dec_gu(const GuArgs& a) {
+             for (int c = 0; c < 4; c++) mine[(r * 4 + c) * 32 + lane] = acc[0][r][c];
+         __syncthreads();
+         if (warp % per_tile == 0 && on) {
+-            float gs[RG][4], us[RG][4];
+ #pragma unroll
+-            for (int r = 0; r < RG; r++)
++            for (int r = 0; r < RG; r++) {
++                float gs[4], us[4];
+ #pragma unroll
+-                for (int c = 0; c < 4; c++) gs[r][c] = us[r][c] = 0.f;
+-            for (int w2 = 0; w2 < ks; w2++) {
+-                const float* og = reinterpret_cast<const float*>(dsm + (warp + w2) * wb);
+-                const float* ou = reinterpret_cast<const float*>(dsm + (warp + ks + w2) * wb);
+-#pragma unroll
+-                for (int r = 0; r < RG; r++)
++                for (int c = 0; c < 4; c++) gs[c] = us[c] = 0.f;
++                for (int w2 = 0; w2 < ks; w2++) {
++                    const float* og = reinterpret_cast<const float*>(dsm + (warp + w2) * wb);
++                    const float* ou = reinterpret_cast<const float*>(dsm + (warp + ks + w2) * wb);
+ #pragma unroll
+                     for (int c = 0; c < 4; c++) {
+-                        gs[r][c] = w2 ? gs[r][c] + og[(r * 4 + c) * 32 + lane] : og[(r * 4 + c) * 32 + lane];
+-                        us[r][c] = w2 ? us[r][c] + ou[(r * 4 + c) * 32 + lane] : ou[(r * 4 + c) * 32 + lane];
++                        const float vg = og[(r * 4 + c) * 32 + lane];
++                        const float vu = ou[(r * 4 + c) * 32 + lane];
++                        gs[c] = w2 ? gs[c] + vg : vg;
++                        us[c] = w2 ? us[c] + vu : vu;
+                     }
+-            }
+-#pragma unroll
+-            for (int r = 0; r < RG; r++)
++                }
+ #pragma unroll
+                 for (int c = 0; c < 4; c++) {
+                     const int i = r * 8 + 2 * t + (c & 1);
+                     if (i >= cnt) continue;
+-                    gu_store(a, a.ent[base + p0 + i], n0 + g + 8 * (c >> 1), gs[r][c] * ag, us[r][c] * au);
++                    gu_store(a, a.ent[base + p0 + i], n0 + g + 8 * (c >> 1), gs[c] * ag, us[c] * au);
+                 }
++            }
+         }
+         __syncthreads();
+     }
+ }
+ 
+ // down (DnArgs; splits: the warps a tile): 16 output columns a tile of expert act[blockIdx.y]
+-template <int RG>
++// MODE: 0 = all active experts (legacy), 1 = routed-only (skips e == a.shared, compile-time fp8=false),
++//       2 = shared-only (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false).
++template <int RG, int MODE = 0>
+ __device__ __forceinline__ void dec_dn(const DnArgs& a) {
+     // (no launch_dependents: the next kernel may be any of the round's, programmatic or not, and some of those
+     // complete without waiting for their predecessor, which would let a later kernel overtake this one; only
+@@ -2650,38 +2691,74 @@ __device__ __forceinline__ void dec_dn(const DnArgs& a) {
+     extern __shared__ __align__(16) uint8_t dsm[];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     const int wb = dec::warpBytes<dec::kRbE, dec::kNsE>(1, RG);
+-    if (a.early_exit && int(blockIdx.y) >= a.nact[0]) return;  // Track C: as dec_gu
+-    const bool live = int(blockIdx.y) < a.nact[0];
+-    const int e = live ? a.act[blockIdx.y] : 0;
++    bool live = false;
++    int e = 0;
++    int base = 0, all = 0;
++    if constexpr (MODE == 2) {
++        if (a.shared < 0) return;
++        e = a.shared;
++        base = a.off[e];
++        all = a.off[e + 1] - base;
++        if (all <= 0) return;
++        live = true;
++    } else {
++        const int na = a.nact[0];
++        if (a.early_exit && int(blockIdx.y) >= na) return;  // Track C: as dec_gu
++        live = int(blockIdx.y) < na;
++        e = live ? a.act[blockIdx.y] : 0;
++        if constexpr (MODE == 1) {
++            if (live && e == a.shared) return;
++        }
++        base = live ? a.off[e] : 0;
++        all = live ? a.off[e + 1] - base : 0;
++    }
+     const int tiles_cta = (blockDim.x >> 5) / a.splits;
+     const int n0 = (blockIdx.x * tiles_cta + warp / a.splits) * 16;
+     const bool on = live && n0 < a.N;
+-    const bool fp8 = e == a.shared;
+-    const int base = live ? a.off[e] : 0, all = live ? a.off[e + 1] - base : 0;
++    const bool fp8 = (MODE == 2) ? true : ((MODE == 1) ? false : (e == a.shared));
+     const uint8_t* w[1] = {reinterpret_cast<const uint8_t*>(a.w2[e])};
+     const uint8_t* ws[1] = {reinterpret_cast<const uint8_t*>(a.s2[e])};
+-    const bool nv = a.fmt == 2 && !fp8;
++    const bool nv = (MODE == 2) ? false : (a.fmt == 2 && !fp8);
+     const float al = nv && live ? a.a2[e] : 1.f;
+     for (int p0 = 0; p0 < max(all, 1); p0 += 8 * RG) {
+         const int cnt = on ? min(8 * RG, all - p0) : 0;
+         auto rows_of = [&](int i) { return a.ent[base + p0 + i]; };
+         float acc[1][RG][4];
+         int lo = 0, hi = 0, sst = 1;
+-        if (nv) {
+-            const int64_t rb = dec::rowBytes<3>(a.I);
+-            if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+-            dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+-                                reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
+-        } else if (fp8) {
++        if constexpr (MODE == 2) {
+             const int64_t rb = dec::rowBytes<0>(a.I);
+             if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+             dec::core<dec::kRbE, dec::kNsE, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                 dsm + warp * wb, acc);
++        } else if constexpr (MODE == 1) {
++            if (nv) {
++                const int64_t rb = dec::rowBytes<3>(a.I);
++                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
++                dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
++                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
++            } else {
++                const int64_t rb = dec::rowBytes<1>(a.I);
++                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
++                dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            }
+         } else {
+-            const int64_t rb = dec::rowBytes<1>(a.I);
+-            if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+-            dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+-                                dsm + warp * wb, acc);
++            if (nv) {
++                const int64_t rb = dec::rowBytes<3>(a.I);
++                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
++                dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
++                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
++            } else if (fp8) {
++                const int64_t rb = dec::rowBytes<0>(a.I);
++                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
++                dec::core<dec::kRbE, dec::kNsE, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            } else {
++                const int64_t rb = dec::rowBytes<1>(a.I);
++                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
++                dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
++                                    dsm + warp * wb, acc);
++            }
+         }
+         const bool lead = dec::reduce<1, RG>(acc, a.splits, dsm, wb);
+         if (lead && on) {
+@@ -2718,14 +2795,26 @@ __device__ __forceinline__ void dec_multi(const DecMulti& m) {
+     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_fp8_r##RG##_kernel(DecMulti a) { dec_multi<0, RG>(a); } \
+     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_fp4_r##RG##_kernel(DecMulti a) { dec_multi<1, RG>(a); } \
+     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_bf_r##RG##_kernel(DecMulti a) { dec_multi<2, RG>(a); }  \
+-    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_r##RG##_kernel(GuArgs a) { dec_gu<RG>(a); }         \
+-    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_r##RG##_kernel(DnArgs a) { dec_dn<RG>(a); }
++    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_r##RG##_kernel(GuArgs a) { dec_gu<RG, 0>(a); }       \
++    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_r##RG##_kernel(DnArgs a) { dec_dn<RG, 0>(a); }
+ TF_DSN_DEC(1)
+ TF_DSN_DEC(2)
+ TF_DSN_DEC(4)
+ TF_DSN_DEC(8)
+ #undef TF_DSN_DEC
+ 
++// L4c: dedicated routed-only RG=1 kernels (skips e == a.shared, compile-time fp8=false) and shared-only RG=2/4/8
++// kernels (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false) so R > 8 routed experts keep RG=1 occupancy
++// while the shared expert keeps wide RG=2/4/8 reuse.
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_routed_r1_kernel(GuArgs a) { dec_gu<1, 1>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_routed_r1_kernel(DnArgs a) { dec_dn<1, 1>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_shared_r2_kernel(GuArgs a) { dec_gu<2, 2>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_shared_r4_kernel(GuArgs a) { dec_gu<4, 2>(a); }
++extern "C" __global__ void __launch_bounds__(256, 1) tf_dsn_dec_gu_shared_r8_kernel(GuArgs a) { dec_gu<8, 2>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r2_kernel(DnArgs a) { dec_dn<2, 2>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r4_kernel(DnArgs a) { dec_dn<4, 2>(a); }
++extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r8_kernel(DnArgs a) { dec_dn<8, 2>(a); }
++
+ // act_quant (tf_dsn_act_quant's codes and scales, the same arithmetic) for decode launches: an ordinary launch that
+ // lets the next kernel (a decode tensor-core kernel, launched as a programmatic dependent launch) start its weights'
+ // prologue while this runs. (Itself not a dependent launch: a predecessor of another kind may let it start early yet
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 95c91d9..0e36c7c 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -539,6 +539,257 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_top_cand_rows_kernel(co
+     flags[blockIdx.x] = 0;
+ }
+ 
++// L4b-exact: local argmax on a rank's vocabulary shard [rows, n] (global ids vocab_lo .. vocab_lo + n - 1),
++// packing 16 B/row (4 x u32 = 1 float4 for all4 RDMA): [val_bits, global_id, row0_is_nan, 0].
++// Matches tf_ds_argmax_rows_kernel / sampling.argmax 0-ULP including NaN and tie-breaking by lowest global id.
++extern "C" __global__ void __launch_bounds__(1024) tf_ds_local_argmax_rows_kernel(const float* logits,
++                                                                                  unsigned long long ld, int n,
++                                                                                  int vocab_lo, unsigned* pkt) {
++    const float* row = logits + (unsigned long long)blockIdx.x * ld;
++    const float ninf = -__int_as_float(0x7f800000);
++    float bv = ninf;
++    int bi = 0x7fffffff;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const float v = row[i];
++        const int gid = vocab_lo + i;
++        if (v == v && (v > bv || (v == bv && gid < bi))) {
++            bv = v;
++            bi = gid;
++        }
++    }
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
++        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
++        if (ov > bv || (ov == bv && oi < bi)) {
++            bv = ov;
++            bi = oi;
++        }
++    }
++    __shared__ float sv[32];
++    __shared__ int si[32];
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    if (lane == 0) {
++        sv[warp] = bv;
++        si[warp] = bi;
++    }
++    __syncthreads();
++    if (warp != 0) return;
++    const int nw = (blockDim.x + 31) >> 5;
++    bv = lane < nw ? sv[lane] : ninf;
++    bi = lane < nw ? si[lane] : 0x7fffffff;
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
++        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
++        if (ov > bv || (ov == bv && oi < bi)) {
++            bv = ov;
++            bi = oi;
++        }
++    }
++    if (lane == 0) {
++        unsigned* o = pkt + (size_t)blockIdx.x * 4;
++        o[0] = __float_as_uint(bv);
++        o[1] = (unsigned)bi;
++        o[2] = (vocab_lo == 0 && n > 0 && row[0] != row[0]) ? 1u : 0u;
++        o[3] = 0u;
++    }
++}
++
++// L4b-exact: merge gathered [world, rows, 4] u32 local argmax packets into global [rows] u32.
++// Independent of rank ordering in `gathered` because each packet carries exact global token id and row[0] NaN bit.
++extern "C" __global__ void __launch_bounds__(256) tf_ds_merge_argmax_rows_kernel(const unsigned* gathered, int world,
++                                                                                 int rows, unsigned* out) {
++    const int r = (int)(blockIdx.x * blockDim.x + threadIdx.x);
++    if (r >= rows) return;
++    const float ninf = -__int_as_float(0x7f800000);
++    float bv = ninf;
++    int bi = 0x7fffffff;
++    bool row0_nan = false;
++    for (int s = 0; s < world; ++s) {
++        const unsigned* p = gathered + ((size_t)s * rows + (size_t)r) * 4;
++        if (p[2] != 0u) row0_nan = true;
++        const int oi = (int)p[1];
++        if (oi != 0x7fffffff) {
++            const float ov = __uint_as_float(p[0]);
++            if (ov > bv || (ov == bv && oi < bi)) {
++                bv = ov;
++                bi = oi;
++            }
++        }
++    }
++    out[r] = row0_nan ? 0u : (unsigned)bi;
++}
++
++// L4b-exact: exact radix-select local top-K (K <= 64) on a rank's vocabulary shard [rows, n] BEFORE all4 RDMA gather.
++// Packs each row into `pkt_u32` u32 words (multiple of 4 = 16B aligned, max 132 u32 = 528 B):
++//   p[0] = flag (0 ok, 1 NaN, 2 > kTies local ties), p[1] = k,
++//   p[2 + 2*a] = __float_as_uint(val[a]), p[2 + 2*a + 1] = (unsigned)(vocab_lo + local_id[a]).
++extern "C" __global__ void __launch_bounds__(1024) tf_ds_local_top_cand_rows_kernel(const float* logits,
++                                                                                    unsigned long long ld, int n,
++                                                                                    int vocab_lo, int count,
++                                                                                    int pkt_u32, unsigned* pkt) {
++    constexpr int kTies = 2048, kWarps = 32;
++    __shared__ unsigned whist[kWarps][256];
++    __shared__ unsigned hist[256];
++    __shared__ unsigned s_prefix, s_mask, s_left, s_above, s_ties;
++    __shared__ float c_val[64];
++    __shared__ int c_id[64];
++    __shared__ int t_id[kTies];
++    const float* row = logits + (unsigned long long)blockIdx.x * ld;
++    unsigned* out_p = pkt + (size_t)blockIdx.x * (size_t)pkt_u32;
++    const int k = count < n ? count : n;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (threadIdx.x == 0) {
++        s_prefix = 0u;
++        s_mask = 0u;
++        s_left = (unsigned)k;
++        s_above = 0u;
++        s_ties = 0u;
++    }
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        for (int b = threadIdx.x; b < kWarps * 256; b += blockDim.x) (&whist[0][0])[b] = 0u;
++        __syncthreads();
++        const unsigned prefix = s_prefix, mask = s_mask;
++        bool nan = false;
++        const int trips = (n + (int)blockDim.x - 1) / (int)blockDim.x;
++        for (int t = 0; t < trips; t++) {
++            const int i = t * (int)blockDim.x + (int)threadIdx.x;
++            unsigned bin = 256u;
++            if (i < n) {
++                const float v = row[i];
++                if (shift == 24) nan |= v != v;
++                const unsigned key = cand_key(v);
++                if ((key & mask) == prefix) bin = (key >> shift) & 255u;
++            }
++            const unsigned peers = __match_any_sync(0xffffffffu, bin);
++            if (bin != 256u && lane == __ffs(peers) - 1) atomicAdd(&whist[warp][bin], (unsigned)__popc(peers));
++        }
++        if (shift == 24 && __syncthreads_or(nan)) {
++            if (threadIdx.x == 0) {
++                out_p[0] = 1u;
++                out_p[1] = 0u;
++            }
++            return;
++        }
++        __syncthreads();
++        for (int b = threadIdx.x; b < 256; b += blockDim.x) {
++            unsigned sum = 0u;
++            for (int w = 0; w < kWarps; w++) sum += whist[w][b];
++            hist[b] = sum;
++        }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            unsigned left = s_left, above = 0u;
++            int b = 255;
++            for (; b > 0; b--) {
++                if (above + hist[b] >= left) break;
++                above += hist[b];
++            }
++            s_left = left - above;
++            s_prefix = prefix | ((unsigned)b << shift);
++            s_mask = mask | (255u << shift);
++        }
++        __syncthreads();
++    }
++    const unsigned cut = s_prefix;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const unsigned key = cand_key(row[i]);
++        if (key > cut) {
++            const unsigned at = atomicAdd(&s_above, 1u);
++            if (at < 64u) {
++                c_val[at] = row[i];
++                c_id[at] = i;
++            }
++        } else if (key == cut) {
++            const unsigned at = atomicAdd(&s_ties, 1u);
++            if (at < (unsigned)kTies) t_id[at] = i;
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x != 0) return;
++    const unsigned above = s_above, ties = s_ties, left = s_left;
++    if (ties > (unsigned)kTies || above + left != (unsigned)k) {
++        out_p[0] = 2u;
++        out_p[1] = 0u;
++        return;
++    }
++    for (unsigned j = 0; j < left; j++) {
++        unsigned best = j;
++        for (unsigned q = j + 1; q < ties; q++)
++            if (t_id[q] < t_id[best]) best = q;
++        const int tmp = t_id[j];
++        t_id[j] = t_id[best];
++        t_id[best] = tmp;
++        c_val[above + j] = row[t_id[j]];
++        c_id[above + j] = t_id[j];
++    }
++    for (int a = 1; a < k; a++) {
++        const float v = c_val[a];
++        const int id = c_id[a];
++        int b = a;
++        while (b > 0 && cand_before(v, id, c_val[b - 1], c_id[b - 1])) {
++            c_val[b] = c_val[b - 1];
++            c_id[b] = c_id[b - 1];
++            b--;
++        }
++        c_val[b] = v;
++        c_id[b] = id;
++    }
++    out_p[0] = 0u;
++    out_p[1] = (unsigned)k;
++    for (int a = 0; a < k; a++) {
++        out_p[2 + 2 * a] = __float_as_uint(c_val[a]);
++        out_p[2 + 2 * a + 1] = (unsigned)(vocab_lo + c_id[a]);
++    }
++    for (int w = 2 + 2 * k; w < pkt_u32; w++) out_p[w] = 0u;
++}
++
++// L4b-exact: exact K-way merge of gathered [world, rows, pkt_u32] local top-K packets into [rows, count] vals & ids.
++// 1 warp per row; shared cursor table avoids any local-memory stack frame or register spills.
++extern "C" __global__ void __launch_bounds__(32) tf_ds_merge_top_cand_rows_kernel(const unsigned* gathered, int world,
++                                                                                  int rows, int count, int pkt_u32,
++                                                                                  float* vals, long long* ids,
++                                                                                  int* flags) {
++    __shared__ int pos[8];
++    __shared__ int len[8];
++    const int r = (int)blockIdx.x;
++    if (r >= rows || threadIdx.x != 0) return;
++    int fl = 0;
++    for (int s = 0; s < world; ++s) {
++        const unsigned* p = gathered + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)pkt_u32;
++        const int f = (int)p[0];
++        if (f != 0 && (fl == 0 || f == 1)) fl = f;
++        pos[s] = 0;
++        len[s] = (int)p[1];
++    }
++    if (fl != 0) {
++        flags[r] = fl;
++        return;
++    }
++    for (int out_i = 0; out_i < count; ++out_i) {
++        int best_s = -1;
++        float best_v = 0.0f;
++        long long best_id = 0;
++        for (int s = 0; s < world; ++s) {
++            const int cur = pos[s];
++            if (cur >= len[s]) continue;
++            const unsigned* p = gathered + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)pkt_u32;
++            const float v = __uint_as_float(p[2 + 2 * cur]);
++            const long long id = (long long)p[2 + 2 * cur + 1];
++            if (best_s < 0 || cand_before(v, id, best_v, best_id)) {
++                best_s = s;
++                best_v = v;
++                best_id = id;
++            }
++        }
++        if (best_s < 0) break;
++        vals[(size_t)r * (size_t)count + out_i] = best_v;
++        ids[(size_t)r * (size_t)count + out_i] = best_id;
++        pos[best_s] += 1;
++    }
++    flags[r] = 0;
++}
++
+ // ---- the vision tower (vit.zig): DeepSeek's ViT and aligner as the served lane runs them on torch, each torch op its
+ // own rounding point (this file builds with --fmad=false, so a product and a sum stay two roundings).
+ 
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index bd90b05..f1b4d44 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -16,6 +16,7 @@ pub const Window = struct {
+     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
+     positions: []const u64, // the absolute position each row's draw is keyed at
+     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
++    copy: bool = false, // solo verbatim copy window (may widen up to copy_rows when unmasked and solo)
+     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
+ 
+     pub fn rows(w: Window) usize {
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 5161f58..557304c 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -13,7 +13,9 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
+ /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
+ pub const Model = struct {
+     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
++    copy_width: u32 = 0, // widest solo verbatim copy window (0: exact_width); keeps family_width/grammar/forced <= exact_width
+     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
++    suppress_copy_pass: bool = false, // skip redundant head pass when a solo stream already has a cached copy hit
+     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
+     mtp: bool = false, // a draft head is loaded
+     speculate: bool = false, // the head can draft from a verify's rows
+@@ -39,9 +41,11 @@ pub const Model = struct {
+ 
+ pub const Config = struct {
+     family_width: u32,
++    copy_rows: u32,
+     max_copy: u32,
+     first_copy: u32,
+     base_width: u32,
++    suppress_copy_pass: bool = false,
+     family_mtp: bool,
+     speculate_early: bool,
+     pipelined: bool,
+@@ -74,9 +78,10 @@ pub const Config = struct {
+     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
+         if (max_rows < 1) return error.BadMaxRows;
+         const width: u32 = @max(1, @min(@max(m.exact_width, 1), max_rows));
+-        const max_copy = width - 1;
++        const copy_rows: u32 = @max(width, @min(if (m.copy_width != 0) m.copy_width else width, max_rows));
++        const max_copy = copy_rows - 1;
+         const first_rows: i64 = if (m.first_copy_rows != 0) m.first_copy_rows else width;
+-        const first_copy: u32 = @intCast(@max(1, @min(@as(i64, max_copy), first_rows - 1)));
++        const first_copy: u32 = @intCast(@max(1, @min(@as(i64, width -| 1), first_rows - 1)));
+         const prior = if (m.draft_prior.len > 0) m.draft_prior else &default_prior;
+         const streams = width >= 2 and m.streams_exact and m.hidden_rows;
+         const batch_rows: u32 = if (m.batch_rows != 0) m.batch_rows else 32;
+@@ -103,9 +108,11 @@ pub const Config = struct {
+         errdefer gpa.free(depth_prior);
+         return .{
+             .family_width = width,
++            .copy_rows = copy_rows,
+             .max_copy = max_copy,
+             .first_copy = first_copy,
+             .base_width = @min(width, first_copy + 1),
++            .suppress_copy_pass = m.suppress_copy_pass,
+             .family_mtp = m.mtp and width >= 2 and m.speculate,
+             .speculate_early = m.speculate_early,
+             .pipelined = m.gpu_tokens,
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index f6ce890..b6cd9cf 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -35,6 +35,7 @@ pub const Who = struct {
+     draft_room: i64,
+     finished: bool,
+     forced: bool,
++    suppress_copy_pass: bool = false,
+     granted: ?u32 = null,
+     gain: ?f64 = null,
+     gain_at: [9]f64 = @splat(0),
+@@ -299,7 +300,7 @@ pub const Rule = struct {
+         else
+             try r.depth(who.*);
+         if (who.forced) return 0;
+-        if (d != 0 and probe.copy(probe.ptr, who)) return 1;
++        if (d != 0 and probe.copy(probe.ptr, who)) return if (who.suppress_copy_pass) 0 else 1;
+         return d;
+     }
+ 
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 346e6cc..cb75cf9 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -35,6 +35,7 @@ pub const Engine = struct {
+     accepted: u64 = 0,
+     shared_rounds: u64 = 0,
+     alone: bool = true, // this step has one live stream: its copies may take their ramp
++    admission_epoch: u64 = 0, // incremented whenever the admitted live set changes (invalidates cached copy probes)
+     steps: u64 = 0,
+     arena: std.heap.ArenaAllocator, // a round's temporaries
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+@@ -122,7 +123,7 @@ pub const Engine = struct {
+         var asked: ?u32 = null;
+         if (e.cfg.family_mtp and s.drafts) {
+             // the head reads the prompt's last row and the first token, and drafts the one after it
+-            const d: u32 = @intCast(try e.rule.depth(win.who(s)));
++            const d: u32 = @intCast(try e.rule.depth(win.who(e, s)));
+             asked = d;
+             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
+             s.dropHeld(e.gpa);
+@@ -145,11 +146,13 @@ pub const Engine = struct {
+             return;
+         }
+         try e.live.append(e.gpa, s);
++        e.admission_epoch += 1;
+     }
+ 
+     /// Take over a stream another driver decoded so far: its cache settled, `pending` and `cache_len` set, no drafts held.
+     pub fn adopt(e: *Engine, s: *Stream) !void {
+         try e.live.append(e.gpa, s);
++        e.admission_epoch += 1;
+     }
+ 
+     /// Release a cancelled stream between rounds: no pending draws or drafts.
+@@ -159,6 +162,7 @@ pub const Engine = struct {
+         for (e.live.items, 0..) |x, i| {
+             if (x == s) {
+                 _ = e.live.orderedRemove(i);
++                e.admission_epoch += 1;
+                 break;
+             }
+         }
+@@ -212,7 +216,9 @@ pub const Engine = struct {
+             e.live.items[kept] = s;
+             kept += 1;
+         }
++        const prev_live = e.live.items.len;
+         e.live.shrinkRetainingCapacity(kept);
++        if (kept != prev_live) e.admission_epoch += 1;
+         try trail.state(e);
+     }
+ 
+@@ -275,7 +281,7 @@ pub const Engine = struct {
+         const held_levels = s.held_levels;
+         if (e.cfg.family_mtp and s.drafts) {
+             if (early and o.cut == null) {
+-                var w = win.who(s);
++                var w = win.who(e, s);
+                 const d: u32 = @intCast(try e.rule.headDepth(&w, null, win.probe(e)));
+                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
+             } else {
+@@ -286,7 +292,7 @@ pub const Engine = struct {
+                 const ms = e.clock.elapsedMs(.cost);
+                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
+                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
+-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
++                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(e, s));
+             }
+         }
+         if (s.graft_room != null and s.rounds > 1) {
+@@ -338,7 +344,7 @@ pub const Engine = struct {
+             if (e.cfg.family_mtp and p.stream.drafts) try heads.append(a, i);
+         }
+         const whos = try a.alloc(depth.Who, heads.items.len);
+-        for (whos, heads.items) |*w, i| w.* = win.who(plans[i].stream);
++        for (whos, heads.items) |*w, i| w.* = win.who(e, plans[i].stream);
+         const budgets = try a.alloc(i64, heads.items.len);
+         e.rule.round_streams = plans.len;
+         try e.rule.budgets(whos, win.probe(e), budgets);
+@@ -390,9 +396,11 @@ pub const Engine = struct {
+                 const own: usize = own_end - 1;
+                 if (p.kind == .copy) {
+                     if (s.proposer) |pr| pr.observe(@intCast(own), @intCast(own_kept));
+-                    if (e.alone) {
++                    if (e.alone and s.grammar == null) {
+                         const width = s.copy_width orelse e.cfg.first_copy;
+                         s.copy_width = if (own_kept == own) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
++                    } else if (s.grammar != null) {
++                        s.copy_width = null;
+                     }
+                 } else if (p.kind == .head) {
+                     if (p.lanes) |l| if (s.odds != null) observeLanes(s, l, path);
+@@ -400,7 +408,7 @@ pub const Engine = struct {
+                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];
+                     var chain_kept: usize = 0;
+                     for (path[1..]) |r| chain_kept += @intFromBool((p.branch_from == 0 or r < p.branch_from) and r < own_end);
+-                    try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
++                    try e.rule.observeDepth(win.who(e, s), std.mem.max(u32, chain), @intCast(chain_kept));
+                 }
+                 var kept_branch: u64 = 0;
+                 if (p.branch_from > 0) {
+@@ -449,7 +457,7 @@ pub const Engine = struct {
+ 
+     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.
+     fn draftLate(e: *Engine, s: *Stream, start: u64, follow: []const u32, path: []const u32, budget: ?i64) !void {
+-        var w = win.who(s);
++        var w = win.who(e, s);
+         const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
+         try e.askDrafts(&.{.{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d }});
+     }
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index 10d3061..ee14358 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -368,3 +368,425 @@ test "structured output: where the grammar spells its own text, its drafts fill
+         try std.testing.expect(s.emitted().len > 4 * s.rounds);
+     }
+ }
++
++/// Counting wrapper over SuffixLookup to assert single-probe stability and zero rejected tokens in history.
++const CountingProposer = struct {
++    inner: *SuffixLookup,
++    calls: usize = 0,
++    saw_rejected: bool = false,
++    expected_prefix: []const u32 = &.{},
++
++    fn proposer(c: *CountingProposer) @import("proposer.zig").Proposer {
++        return .{ .ptr = c, .vtable = &.{ .propose = proposeFn, .last_match = lastMatchFn, .observe = observeFn } };
++    }
++
++    fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
++        const c: *CountingProposer = @ptrCast(@alignCast(ptr));
++        c.calls += 1;
++        if (c.expected_prefix.len > 0) {
++            if (context.len > c.expected_prefix.len or !std.mem.eql(u32, context, c.expected_prefix[0..context.len])) {
++                c.saw_rejected = true;
++            }
++        }
++        return c.inner.propose(context, max_draft);
++    }
++
++    fn lastMatchFn(ptr: *anyopaque) i64 {
++        const c: *CountingProposer = @ptrCast(@alignCast(ptr));
++        return c.inner.last_match;
++    }
++
++    fn observeFn(ptr: *anyopaque, proposed: i64, accepted: i64) void {
++        const c: *CountingProposer = @ptrCast(@alignCast(ptr));
++        c.inner.observe(proposed, accepted) catch {};
++    }
++};
++
++/// Deterministic script backend for testing L3 copy ramp, mismatch reset, pass suppression, and width caps.
++const ScriptTarget = struct {
++    const be = @import("backend.zig");
++    gpa: std.mem.Allocator,
++    script: []const u32, // emitted tokens (indexed from 0 = first token after prompt)
++    prompt_len: usize,
++    window_rows: std.ArrayList(usize) = .empty,
++    copy_flags: std.ArrayList(bool) = .empty,
++    draft_depths: std.ArrayList(u32) = .empty,
++    held_count: std.AutoHashMapUnmanaged(*sm.Stream, u32) = .empty,
++    first_tok: u32 = 0,
++
++    fn deinit(t: *ScriptTarget) void {
++        t.window_rows.deinit(t.gpa);
++        t.copy_flags.deinit(t.gpa);
++        t.draft_depths.deinit(t.gpa);
++        t.held_count.deinit(t.gpa);
++    }
++
++    fn backend(t: *ScriptTarget) be.Backend {
++        return .{ .ptr = t, .vtable = &.{
++            .prefill = prefillFn,
++            .first = firstFn,
++            .first_masked = firstMaskedFn,
++            .queue = queueFn,
++            .read = readFn,
++            .verify = verifyFn,
++            .keep = keepFn,
++            .draft = draftFn,
++            .held = heldFn,
++            .release = releaseFn,
++        } };
++    }
++
++    fn of(ptr: *anyopaque) *ScriptTarget {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn at(t: *const ScriptTarget, pos: u64) u32 {
++        if (pos < t.prompt_len) return 0;
++        const idx: usize = @intCast(pos - t.prompt_len);
++        return if (idx < t.script.len) t.script[idx] else 96;
++    }
++
++    fn prefillFn(_: *anyopaque, _: *sm.Stream) anyerror!void {}
++
++    fn firstFn(ptr: *anyopaque, _: *sm.Stream, position: u64) anyerror!u64 {
++        const t = of(ptr);
++        t.first_tok = t.at(position);
++        return 1;
++    }
++
++    fn firstMaskedFn(ptr: *anyopaque, s: *sm.Stream, position: u64, _: []const u32) anyerror!u64 {
++        return firstFn(ptr, s, position);
++    }
++
++    fn queueFn(_: *anyopaque, _: *sm.Stream, _: be.Feed, _: u64) anyerror!u64 {
++        return error.NotPipelined;
++    }
++
++    fn readFn(ptr: *anyopaque, _: u64) anyerror!u32 {
++        return of(ptr).first_tok;
++    }
++
++    fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        const t = of(ptr);
++        for (windows, out) |w, *o| {
++            try t.window_rows.append(t.gpa, w.rows());
++            try t.copy_flags.append(t.gpa, w.copy);
++            for (0..w.held) |j| o.drafts[j] = 88; // intentionally wrong head draft so only copies accept
++            for (w.tokens, 0..) |tok, j| o.drafts[w.held + j] = tok;
++            for (w.positions, 0..) |pos, r| o.sampled[r] = t.at(pos);
++        }
++    }
++
++    fn keepFn(_: *anyopaque, _: []const be.Window, _: []const []const u32) anyerror!void {}
++
++    fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++        const t = of(ptr);
++        for (requests) |r| {
++            try t.draft_depths.append(t.gpa, r.depth);
++            try t.held_count.put(t.gpa, r.stream, r.depth);
++        }
++    }
++
++    fn heldFn(ptr: *anyopaque, s: *sm.Stream, out: []u32) anyerror!void {
++        _ = ptr;
++        _ = s;
++        @memset(out, 88);
++    }
++
++    fn releaseFn(ptr: *anyopaque, s: *sm.Stream) void {
++        _ = of(ptr).held_count.remove(s);
++    }
++};
++
++fn dsv41CopyCfg(copy_width: u32, suppress: bool) !Config {
++    var costs: [6]@import("config.zig").Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 10.0 + 0.5 * @as(f64, @floatFromInt(w)) };
++    return Config.init(gpa, .{
++        .exact_width = 6,
++        .copy_width = copy_width,
++        .suppress_copy_pass = suppress,
++        .gpu_tokens = false,
++        .mtp = true,
++        .speculate = true,
++        .speculate_early = false,
++        .drafts = 5,
++        .window_costs = &costs,
++        .mtp_step_ms = 0.5,
++        .hidden_rows = true,
++        .batch_rows = 48,
++        .max_streams = 8,
++        .draft_streams = true,
++    }, 48, 47);
++}
++
++test "L3 solo copy width ramps 6 -> 12 -> 16, resets to 6 on mismatch, suppresses head pass, and never leaks rejected tokens" {
++    var cfg = try dsv41CopyCfg(16, true);
++    defer cfg.deinit(gpa);
++    try std.testing.expectEqual(@as(u32, 6), cfg.family_width);
++    try std.testing.expectEqual(@as(u32, 16), cfg.copy_rows);
++    try std.testing.expectEqual(@as(u32, 5), cfg.first_copy);
++    try std.testing.expectEqual(@as(u32, 15), cfg.max_copy);
++    try std.testing.expectEqual(@as(u32, 5), cfg.most_drafts);
++
++    // Prompt has 80 distinct tokens [10..89], then repeats the 8-token anchor [10..17].
++    // Target emits tokens [18..72] verbatim (55 matches -> 6, 12, 16, 16), then diverges at token 73 (91 instead of 73),
++    // then matches anchor [20..27] followed by [28..40] so the next copy window after mismatch starts back at 6 rows!
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    for (10..90) |v| try prompt.append(gpa, @intCast(v));
++    for (10..18) |v| try prompt.append(gpa, @intCast(v)); // 8-token anchor matching start of prompt
++
++    var script: std.ArrayList(u32) = .empty;
++    defer script.deinit(gpa);
++    // First token drawn at prefill: 18 (matches prompt[8])
++    for (18..73) |v| try script.append(gpa, @intCast(v)); // 55 verbatim tokens
++    // Mismatch right in the middle of a 16-row copy window, followed by anchor [20..27] and continuation [28..45]
++    try script.append(gpa, 95); // breaks match
++    for (20..46) |v| try script.append(gpa, @intCast(v));
++
++    var full_expected: std.ArrayList(u32) = .empty;
++    defer full_expected.deinit(gpa);
++    try full_expected.appendSlice(gpa, prompt.items);
++    try full_expected.appendSlice(gpa, script.items);
++
++    var target: ScriptTarget = .{ .gpa = gpa, .script = script.items, .prompt_len = prompt.items.len };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer engine.deinit();
++
++    var lookup = try SuffixLookup.init(gpa, .{ .min_match = 6 });
++    defer lookup.deinit();
++    var cp: CountingProposer = .{ .inner = &lookup, .expected_prefix = full_expected.items };
++
++    var s = try sm.Stream.init(gpa, .{
++        .id = "copy-ramp",
++        .prompt = prompt.items,
++        .max_new = @intCast(script.items.len),
++        .eos = &.{96},
++        .proposer = cp.proposer(),
++    });
++    defer s.deinit(gpa);
++    try engine.addStream(&s);
++    while (engine.activeCount() > 0) try engine.step();
++
++    // Exact token parity and zero rejected tokens ever seen by SuffixLookup
++    try std.testing.expectEqualSlices(u32, script.items, s.emitted());
++    try std.testing.expect(!cp.saw_rejected);
++
++    // Observe the copy windows in order: must ramp 6 -> 12 -> 16 -> 16, then after mismatch reset back to 6!
++    var copy_widths: std.ArrayList(usize) = .empty;
++    defer copy_widths.deinit(gpa);
++    for (target.window_rows.items, target.copy_flags.items) |w, is_copy| {
++        if (is_copy) try copy_widths.append(gpa, w);
++    }
++    try std.testing.expect(copy_widths.items.len >= 5);
++    try std.testing.expectEqual(@as(usize, 6), copy_widths.items[0]);
++    try std.testing.expectEqual(@as(usize, 12), copy_widths.items[1]);
++    try std.testing.expectEqual(@as(usize, 16), copy_widths.items[2]);
++    try std.testing.expectEqual(@as(usize, 16), copy_widths.items[3]);
++    // After mismatch, the next copy window resets to 6 rows!
++    var saw_reset = false;
++    for (copy_widths.items[4..]) |w| {
++        if (w == 6) {
++            saw_reset = true;
++            break;
++        }
++    }
++    try std.testing.expect(saw_reset);
++
++    // Pass suppression: during solo copy hits, draft depth == 0 (suppressed)
++    var suppressed_count: usize = 0;
++    for (target.draft_depths.items) |d| {
++        if (d == 0) suppressed_count += 1;
++    }
++    try std.testing.expect(suppressed_count >= 4);
++
++    // Single-probe invariant: total propose() calls <= rounds + 1 (1 at first plan + at most 1 per round)
++    try std.testing.expect(cp.calls <= s.rounds + 1);
++}
++
++test "L3 silence-counter stability: single propose() per round under silence in both solo and shared rounds" {
++    var cfg = try dsv41CopyCfg(16, true);
++    defer cfg.deinit(gpa);
++
++    // Prompt has [10..29] then anchor [10..17]; script[0]=18 completes match [10..18] so Round 1 proposes [19..23],
++    // while script[1..]=50.. disagrees -> observe(5, 0) sets silent_for = 10 on Round 1.
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    for (10..30) |v| try prompt.append(gpa, @intCast(v));
++    for (10..18) |v| try prompt.append(gpa, @intCast(v));
++
++    var script: [30]u32 = undefined;
++    script[0] = 18;
++    for (script[1..], 0..) |*t, i| t.* = @intCast(50 + (i % 30));
++
++    // Solo case: 6 rounds -> Round 1 triggers silent_for = 10, then 5 subsequent rounds + end-of-round-6 probe = 6 ticks.
++    {
++        var target: ScriptTarget = .{ .gpa = gpa, .script = &script, .prompt_len = prompt.items.len };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++
++        var lookup = try SuffixLookup.init(gpa, .{ .min_match = 6, .window = 1, .silence_rounds = 10 });
++        defer lookup.deinit();
++        var cp: CountingProposer = .{ .inner = &lookup };
++
++        var s = try sm.Stream.init(gpa, .{
++            .id = "silence-solo",
++            .prompt = prompt.items,
++            .max_new = 12,
++            .eos = &.{96},
++            .proposer = cp.proposer(),
++        });
++        defer s.deinit(gpa);
++        try engine.addStream(&s);
++        for (0..6) |_| if (engine.activeCount() > 0) try engine.step();
++        // Round 1 proposes once (triggers silent_for=10), then probes once per round end -> 6 silence ticks, silent_for == 4.
++        // Without caching, headDepth + plan would tick silence 2x per round (hitting 0!).
++        try std.testing.expectEqual(@as(i64, 6), lookup.silenced_rounds);
++        try std.testing.expectEqual(@as(i64, 4), lookup.silent_for);
++        try std.testing.expectEqual(@as(usize, 7), cp.calls);
++    }
++
++    // Shared case (2 streams): depth.zig:310,312 calls headDepth twice + plan once -> must STILL only tick silence ONCE per round!
++    {
++        var shared_cfg = try dsv41CopyCfg(16, true);
++        defer shared_cfg.deinit(gpa);
++        shared_cfg.node_probabilities = true;
++
++        var target: ScriptTarget = .{ .gpa = gpa, .script = &script, .prompt_len = prompt.items.len };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var engine = Engine.init(gpa, &shared_cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++
++        var l1 = try SuffixLookup.init(gpa, .{ .min_match = 6, .window = 1, .silence_rounds = 10 });
++        defer l1.deinit();
++        var cp1: CountingProposer = .{ .inner = &l1 };
++        var l2 = try SuffixLookup.init(gpa, .{ .min_match = 6, .window = 1, .silence_rounds = 10 });
++        defer l2.deinit();
++        var cp2: CountingProposer = .{ .inner = &l2 };
++
++        var s1 = try sm.Stream.init(gpa, .{ .id = "s1", .prompt = prompt.items, .max_new = 12, .eos = &.{96}, .proposer = cp1.proposer() });
++        defer s1.deinit(gpa);
++        var s2 = try sm.Stream.init(gpa, .{ .id = "s2", .prompt = prompt.items, .max_new = 12, .eos = &.{96}, .proposer = cp2.proposer() });
++        defer s2.deinit(gpa);
++        try engine.addStream(&s1);
++        try engine.addStream(&s2);
++        for (0..4) |_| if (engine.activeCount() > 0) try engine.step();
++        // Without caching, 3 calls/round (2 in budgets + 1 in plan) would burn 10+ silence ticks in 4 rounds!
++        try std.testing.expectEqual(@as(i64, 4), l1.silenced_rounds);
++        try std.testing.expectEqual(@as(i64, 6), l1.silent_for);
++        try std.testing.expectEqual(@as(usize, 5), cp1.calls);
++    }
++}
++
++test "L3 admission change invalidates solo 16-row copy cache and clamps shared round <= 6 rows" {
++    var cfg = try dsv41CopyCfg(16, true);
++    defer cfg.deinit(gpa);
++
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    for (10..80) |v| try prompt.append(gpa, @intCast(v));
++    for (10..18) |v| try prompt.append(gpa, @intCast(v));
++
++    var script: std.ArrayList(u32) = .empty;
++    defer script.deinit(gpa);
++    for (18..75) |v| try script.append(gpa, @intCast(v));
++
++    var target: ScriptTarget = .{ .gpa = gpa, .script = script.items, .prompt_len = prompt.items.len };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer engine.deinit();
++
++    var p1_l = try SuffixLookup.init(gpa, .{ .min_match = 6 });
++    defer p1_l.deinit();
++    var s1 = try sm.Stream.init(gpa, .{ .id = "s1", .prompt = prompt.items, .max_new = 50, .eos = &.{96}, .proposer = p1_l.proposer() });
++    defer s1.deinit(gpa);
++    try engine.addStream(&s1);
++    // Step 1 (6 rows) and Step 2 (12 rows) solo -> end of Step 2 caches a 16-row (15 draft) solo copy proposal!
++    try engine.step();
++    try engine.step();
++    try std.testing.expect(s1.copy_cache.valid);
++    try std.testing.expectEqual(@as(usize, 15), s1.copy_cache.tokens.items.len);
++
++    // Now admit a second stream before Step 3! Admission epoch increments, alone becomes false.
++    var p2_l = try SuffixLookup.init(gpa, .{ .min_match = 6 });
++    defer p2_l.deinit();
++    var s2 = try sm.Stream.init(gpa, .{ .id = "s2", .prompt = prompt.items, .max_new = 10, .eos = &.{96}, .proposer = p2_l.proposer() });
++    defer s2.deinit(gpa);
++    try engine.addStream(&s2);
++
++    const before_windows = target.window_rows.items.len;
++    try engine.step(); // Shared round: BOTH streams must be strictly <= 6 rows!
++    for (target.window_rows.items[before_windows..]) |rows| {
++        try std.testing.expect(rows <= 6);
++    }
++}
++
++test "L3 grammar and forced windows stay strictly <= 6 rows when copy_width = 16" {
++    var cfg = try dsv41CopyCfg(16, true);
++    defer cfg.deinit(gpa);
++
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    for (10..70) |v| try prompt.append(gpa, @intCast(v));
++    for (10..18) |v| try prompt.append(gpa, @intCast(v));
++
++    var script: std.ArrayList(u32) = .empty;
++    defer script.deinit(gpa);
++    for (18..55) |v| try script.append(gpa, @intCast(v));
++
++    // Grammar-constrained solo stream with verbatim copy match: must never exceed 6 rows!
++    {
++        var target: ScriptTarget = .{ .gpa = gpa, .script = script.items, .prompt_len = prompt.items.len };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++
++        var lookup = try SuffixLookup.init(gpa, .{ .min_match = 6 });
++        defer lookup.deinit();
++        var g: Classes = .{ .length = 35, .free = true };
++        var k: grammar.Constraint = .init(g.rules(), (fake.vocab + 31) / 32, null);
++        var s = try sm.Stream.init(gpa, .{
++            .id = "gram",
++            .prompt = prompt.items,
++            .max_new = 35,
++            .eos = &.{96},
++            .proposer = lookup.proposer(),
++            .grammar = &k,
++        });
++        defer s.deinit(gpa);
++        try engine.addStream(&s);
++        while (engine.activeCount() > 0) try engine.step();
++        for (target.window_rows.items) |rows| try std.testing.expect(rows <= 6);
++    }
++
++    // Forced close tokens (10 forced tokens): must stay <= base_width = 6 rows!
++    {
++        var target: ScriptTarget = .{ .gpa = gpa, .script = script.items, .prompt_len = prompt.items.len };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++
++        const close = [_]u32{ 90, 91, 92, 93, 94, 90, 91, 92, 93, 94 };
++        var s = try sm.Stream.init(gpa, .{
++            .id = "forced",
++            .prompt = prompt.items,
++            .max_new = 25,
++            .eos = &.{96},
++            .think_budget = 2,
++            .think_close = &close,
++            .think_end = 99,
++        });
++        defer s.deinit(gpa);
++        try engine.addStream(&s);
++        while (engine.activeCount() > 0) try engine.step();
++        for (target.window_rows.items) |rows| try std.testing.expect(rows <= 6);
++    }
++}
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index b72c04c..64628c0 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -105,6 +105,33 @@ pub const Held = struct {
+     parents: ?[]i32 = null,
+ };
+ 
++/// Single-probe cached result of `SuffixLookup.propose()` for one round, avoiding double-mutating proposer silence.
++pub const CachedCopy = struct {
++    valid: bool = false,
++    context_len: usize = 0,
++    pending: ?u32 = null,
++    grammar: ?*const grammar.Constraint = null,
++    mode: ?Mode = null,
++    forced: bool = false,
++    draft_room: i64 = 0,
++    alone: bool = false,
++    admission_epoch: u64 = 0,
++    width: u32 = 0,
++    proposer: ?*anyopaque = null,
++    tokens: std.ArrayList(u32) = .empty, // empty while valid => cached miss
++
++    pub fn invalidate(c: *CachedCopy) void {
++        c.valid = false;
++        c.tokens.clearRetainingCapacity();
++    }
++
++    pub fn deinit(c: *CachedCopy, gpa: Allocator) void {
++        c.tokens.deinit(gpa);
++        c.tokens = .empty;
++        c.valid = false;
++    }
++};
++
+ /// An image in the prompt (a vision family's): the span of `tokens` positions from `at` it fills (each position carries
+ /// the image token id), and the payload its family's Vision.prepare made, or with `rows` its span's embedding rows
+ /// ready (a gate's input).
+@@ -206,6 +233,7 @@ pub const Stream = struct {
+     gain: ?f64 = null, // the expected landed drafts of its last grant (allocate; depth.Rule.prepassSelect)
+     gain_at: [9]f64 = @splat(0), // gain_at[j]: those of its first j granted drafts (j <= granted, 8 at most)
+     copy_width: ?u32 = null,
++    copy_cache: CachedCopy = .{},
+ 
+     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+         var s: Stream = .{
+@@ -237,15 +265,17 @@ pub const Stream = struct {
+     }
+ 
+     pub fn deinit(s: *Stream, gpa: Allocator) void {
++        s.dropRoundState(gpa);
++        s.copy_cache.deinit(gpa);
+         s.context.deinit(gpa);
+         s.force.deinit(gpa);
+-        s.dropRoundState(gpa);
+     }
+ 
+     /// Forget the round loop's state (Python `_release_stream_state`).
+     pub fn dropRoundState(s: *Stream, gpa: Allocator) void {
+         if (s.depth) |*d| d.deinit(gpa);
+         s.dropHeld(gpa);
++        s.copy_cache.invalidate();
+         s.depth = null;
+         s.mode = null;
+         s.inflight = null;
+@@ -305,6 +335,7 @@ pub const Stream = struct {
+ 
+     /// Begin the thinking budget's close: its first token now, the rest forced after it.
+     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
++        s.copy_cache.invalidate();
+         s.think_open = false;
+         s.force.clearRetainingCapacity();
+         try s.force.appendSlice(gpa, s.think_close[1..]);
+@@ -324,6 +355,7 @@ pub const Stream = struct {
+ 
+     /// Append tokens until the stream finishes; how many landed (a prefix of `tokens`).
+     pub fn commit(s: *Stream, gpa: Allocator, tokens: []const u32) !usize {
++        if (tokens.len > 0) s.copy_cache.invalidate();
+         var landed: usize = 0;
+         for (tokens) |t| {
+             if (s.finished) break;
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 940c719..21c07d8 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -46,6 +46,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
+         if (q.parents) |parents| e.gpa.free(parents);
+     };
+     if (s.force.items.len > 0) {
++        s.copy_cache.invalidate();
+         const width: usize = if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1;
+         const take = @min(width - 1, s.force.items.len);
+         const forced = try a.dupe(u32, s.force.items[0..take]);
+@@ -55,7 +56,10 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
+         p.tokens = forced;
+     } else {
+         var copy: []const u32 = &.{};
+-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
++        if (copied) |c| {
++            s.copy_cache.invalidate();
++            copy = c;
++        } else if (s.drafts) copy = try copyProposalCached(e, s, true) else s.copy_cache.invalidate();
+         if (copy.len > 0) {
+             p.kind = .copy;
+             p.tokens = try a.dupe(u32, copy);
+@@ -132,20 +136,76 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
+     return .{ .tokens = chain, .others = others };
+ }
+ 
+-/// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`); the proposer owns them.
++/// Width cap for a copy proposal: solo unmasked streams may ramp up to `max_copy`, while shared or grammar-constrained
++/// streams stay strictly bounded by `family_width - 1`.
++fn copyWidth(e: *const Engine, s: *const Stream) u32 {
++    const base_max = e.cfg.family_width -| 1;
++    if (s.grammar != null) return @min(e.cfg.first_copy, base_max);
++    return if (e.alone) (s.copy_width orelse e.cfg.first_copy) else @min(e.cfg.first_copy, base_max);
++}
++
++/// Single-probe cached copy proposal: probes `SuffixLookup.propose()` at most once per round state so lookahead
++/// probes (depth.zig / headDepth) and planning never double-mutate the proposer's silence counter or proposal counts.
++/// Cache invalidates cleanly on any context, pending, grammar, mode, forced, draft_room, alone, admission_epoch,
++/// width, or proposer change. When `consume` is true, duplicates the cached slice into the round arena and clears cache.
++pub fn copyProposalCached(e: *Engine, s: *Stream, consume: bool) ![]const u32 {
++    const p = s.proposer orelse {
++        s.copy_cache.invalidate();
++        return &.{};
++    };
++    if (e.cfg.max_copy == 0 or s.force.items.len > 0) {
++        s.copy_cache.invalidate();
++        return &.{};
++    }
++    const width = copyWidth(e, s);
++    const room = s.draftRoom();
++    const c = &s.copy_cache;
++    const hit = c.valid and
++        c.context_len == s.context.items.len and
++        c.pending == s.pending and
++        c.grammar == s.grammar and
++        c.mode == s.mode and
++        c.forced == (s.force.items.len > 0) and
++        c.draft_room == room and
++        c.alone == e.alone and
++        c.admission_epoch == e.admission_epoch and
++        c.width == width and
++        c.proposer == p.ptr;
++    if (!hit) {
++        c.invalidate();
++        const copied = p.propose(s.context.items, @min(@as(i64, width), room - 1)) catch return &.{};
++        if (copied.len >= 2 and p.lastMatch() >= e.cfg.enter_match) {
++            try c.tokens.appendSlice(e.gpa, copied);
++        }
++        c.valid = true;
++        c.context_len = s.context.items.len;
++        c.pending = s.pending;
++        c.grammar = s.grammar;
++        c.mode = s.mode;
++        c.forced = s.force.items.len > 0;
++        c.draft_room = room;
++        c.alone = e.alone;
++        c.admission_epoch = e.admission_epoch;
++        c.width = width;
++        c.proposer = p.ptr;
++    }
++    if (consume) {
++        const out = if (c.tokens.items.len > 0) try e.arena.allocator().dupe(u32, c.tokens.items) else &.{};
++        c.invalidate();
++        return out;
++    }
++    return c.tokens.items;
++}
++
++/// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`), cached once per round.
+ pub fn copyProposal(e: *Engine, s: *Stream) ![]const u32 {
+-    const p = s.proposer orelse return &.{};
+-    if (e.cfg.max_copy == 0 or s.force.items.len > 0) return &.{};
+-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+-    const copied = p.propose(s.context.items, @min(@as(i64, width), s.draftRoom() - 1)) catch return &.{};
+-    if (copied.len < 2 or p.lastMatch() < e.cfg.enter_match) return &.{};
+-    return copied;
++    return copyProposalCached(e, s, false);
+ }
+ 
+ pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
+     const e: *Engine = @ptrCast(@alignCast(ptr));
+     const s: *Stream = @ptrCast(@alignCast(w.stream.?));
+-    const copied = copyProposal(e, s) catch return false;
++    const copied = copyProposalCached(e, s, false) catch return false;
+     return copied.len > 0;
+ }
+ 
+@@ -153,8 +213,18 @@ pub fn probe(e: *Engine) depth.Probe {
+     return .{ .ptr = e, .copy = copyAhead };
+ }
+ 
+-pub fn who(s: *Stream) depth.Who {
+-    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .gain = s.gain, .gain_at = s.gain_at, .stream = s };
++pub fn who(e: *const Engine, s: *Stream) depth.Who {
++    return .{
++        .state = &s.depth,
++        .draft_room = s.draftRoom(),
++        .finished = s.finished,
++        .forced = s.force.items.len > 0,
++        .suppress_copy_pass = e.alone and e.cfg.suppress_copy_pass and s.grammar == null and s.force.items.len == 0,
++        .granted = s.granted,
++        .gain = s.gain,
++        .gain_at = s.gain_at,
++        .stream = s,
++    };
+ }
+ 
+ /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
+@@ -220,7 +290,7 @@ pub fn nodeChances(e: *Engine, s: *Stream, n: usize) ![]const f64 {
+             if (try chances(e.backend.ptr, s, out)) return out;
+         }
+     }
+-    return alloc.chainProbabilities(a, try e.rule.rates(who(s)), n);
++    return alloc.chainProbabilities(a, try e.rule.rates(who(e, s)), n);
+ }
+ 
+ /// Structured output: the rows an accepted path can use, each row's bits, and the grammar's drafts after a lone chain.
+@@ -270,7 +340,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
+     const ds = try accept.depths(a, parents);
+     const positions = try a.alloc(u64, rows);
+     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
+-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
++    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .copy = p.kind == .copy, .masks = p.masks };
+ }
+ 
+ pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 30df839..d3b1431 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -258,6 +258,10 @@ fn pairGather(e: *const Engine, src: u64, dst: u64, R: usize, width: usize) !voi
+     return tw.pairGather(e, src, dst, R, width, 4);
+ }
+ 
++/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 MarkovGather over the all4 RDMA ring (in NCCL rank order)
++/// instead of falling back to 5x 4-rank NCCL allGathers/pass when `e.ring == null`.
++pub var markov_rdma: bool = true;
++
+ /// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst.
+ const MarkovGather = struct {
+     e: *const Engine,
+@@ -265,6 +269,10 @@ const MarkovGather = struct {
+ 
+     fn run(ctx: *anyopaque, send: u64, rows: usize) anyerror!u64 {
+         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
++        if (markov_rdma) if (g.e.two) |tw| {
++            try tw.allGather4(g.e, send, g.dst, rows, 16);
++            return g.dst;
++        };
+         try g.e.gatherF32(send, g.dst, rows * 4);
+         return g.dst;
+     }
+diff --git a/zig/src/families/dsv41/engram_aio.zig b/zig/src/families/dsv41/engram_aio.zig
+index 970a062..481e2f0 100644
+--- a/zig/src/families/dsv41/engram_aio.zig
++++ b/zig/src/families/dsv41/engram_aio.zig
+@@ -299,6 +299,96 @@ pub const Aio = struct {
+         return a.submitRecordsLocked(pk, ids, dsts);
+     }
+ 
++    /// L4c: submit unpacked weight + scale reads for `ids` into arbitrary per-row scatter destinations `dst_w[i]` /
++    /// `dst_s[i]` (e.g., cache-miss slots inside pinned decode staging), avoiding heap allocs for `cbs`/`ptrs` when
++    /// `2 * ids.len <= 2048`. Returns batch id (`0` if `ids.len == 0`).
++    fn submitUnpackedScatterLocked(a: *Aio, t: engram_io.Table, ids: []const i64, dst_w: []const [*]u8, dst_s: []const [*]u8) !u64 {
++        const reads = 2 * ids.len;
++        if (reads == 0) return 0;
++        if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
++        if (t.row_w + block > slot or t.row_s + block > slot) return error.RowTooWide;
++        for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange;
++        const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
++        const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
++        while (true) {
++            var busy = false;
++            for (a.live.items) |l| {
++                const b = a.batches.get(l[0]) orelse continue;
++                const lap_lo = a.head -| a.slots;
++                const lap_hi = (a.head + reads) -| a.slots;
++                if (b.left > 0 and l[1] < lap_hi and l[1] + b.n > lap_lo) {
++                    busy = true;
++                    break;
++                }
++            }
++            if (!busy) break;
++            a.reap();
++        }
++        const id = a.next_id;
++        a.next_id += 1;
++        var b: Batch = .{
++            .first = a.head,
++            .n = reads,
++            .left = reads,
++            .dst = try a.gpa.alloc(?[*]u8, reads),
++            .skew = try a.gpa.alloc(usize, reads),
++            .bytes = try a.gpa.alloc(usize, reads),
++        };
++        errdefer a.freeBatch(b);
++        var cbs_stack: [2048]Iocb = undefined;
++        var ptrs_stack: [2048]*Iocb = undefined;
++        const heap_cbs = reads > cbs_stack.len;
++        const cbs = if (heap_cbs) try a.gpa.alloc(Iocb, reads) else cbs_stack[0..reads];
++        defer if (heap_cbs) a.gpa.free(cbs);
++        const ptrs = if (heap_cbs) try a.gpa.alloc(*Iocb, reads) else ptrs_stack[0..reads];
++        defer if (heap_cbs) a.gpa.free(ptrs);
++        for (0..reads) |j| {
++            const i = j >> 1;
++            const sc = j & 1 == 1;
++            const rb = if (sc) t.row_s else t.row_w;
++            const row: u64 = @intCast(ids[i]);
++            const off = (if (sc) t.base_s else t.base_w) + row * rb;
++            const lo = std.mem.alignBackward(u64, off, block);
++            b.skew[j] = @intCast(off - lo);
++            b.bytes[j] = rb;
++            b.dst[j] = if (sc) dst_s[i] else dst_w[i];
++            cbs[j] = .{
++                .data = (id << 20) | j,
++                .lio_opcode = cmd_pread,
++                .fildes = @intCast(if (sc) fd_s else fd_w),
++                .buf = @intFromPtr(a.ring[((a.head + j) % a.slots) * slot ..].ptr),
++                .nbytes = std.mem.alignForward(u64, off + rb - lo, block),
++                .offset = @intCast(lo),
++            };
++            ptrs[j] = &cbs[j];
++        }
++        try a.batches.put(a.gpa, id, b);
++        errdefer _ = a.batches.remove(id);
++        try a.live.append(a.gpa, .{ id, b.first });
++        a.head += reads;
++        var sent: usize = 0;
++        while (sent < reads) {
++            const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
++            if (r <= 0) {
++                const bp = a.batches.getPtr(id).?;
++                bp.left -= reads - sent;
++                bp.failed = true;
++                break;
++            }
++            sent += @intCast(r);
++        }
++        return id;
++    }
++
++    /// Submit unpacked misses for `ids` landing directly into `dst_w[i]` / `dst_s[i]`; empty `ids` returns 0.
++    pub fn startUnpackedScatter(a: *Aio, t: engram_io.Table, ids: []const i64, dst_w: []const [*]u8, dst_s: []const [*]u8) !u64 {
++        if (dst_w.len != ids.len or dst_s.len != ids.len) return error.BadSize;
++        if (ids.len == 0) return 0;
++        a.mutex.lockUncancelable(a.io);
++        defer a.mutex.unlock(a.io);
++        return a.submitUnpackedScatterLocked(t, ids, dst_w, dst_s);
++    }
++
+     /// Submit rows `ids` of table `t` (weight and scale rows), landing in out_w ([ids.len, row_w]) and out_s as they
+     /// complete (keep both alive until `wait` returns). Returns the batch id.
+     pub fn start(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
+@@ -386,4 +476,22 @@ test "AIO rows equal the pool's, across a ring that wraps" {
+     var big_s: [9 * 3]u8 = undefined;
+     const nine: [9]i64 = @splat(0);
+     try std.testing.expectError(error.TooManyRows, aio.start(tab, &nine, &big_w, &big_s));
++
++    // L4c: startUnpackedScatter into non-contiguous slots equals Pool.gather
++    const sc_ids = [_]i64{ 5, 199, 42, 299 };
++    var sw: [8 * 100]u8 = @splat(0);
++    var ss: [8 * 3]u8 = @splat(0);
++    const dst_w = [_][*]u8{ sw[1 * 100 ..].ptr, sw[3 * 100 ..].ptr, sw[5 * 100 ..].ptr, sw[7 * 100 ..].ptr };
++    const dst_s = [_][*]u8{ ss[1 * 3 ..].ptr, ss[3 * 3 ..].ptr, ss[5 * 3 ..].ptr, ss[7 * 3 ..].ptr };
++    var want_sw: [4 * 100]u8 = undefined;
++    var want_ss: [4 * 3]u8 = undefined;
++    try pool.gather(tab, &sc_ids, &want_sw, &want_ss);
++    try std.testing.expectEqual(@as(u64, 0), try aio.startUnpackedScatter(tab, &.{}, &.{}, &.{}));
++    const sid = try aio.startUnpackedScatter(tab, &sc_ids, &dst_w, &dst_s);
++    try aio.wait(sid);
++    for (0..4) |i| {
++        const slot_i = 2 * i + 1;
++        try std.testing.expectEqualSlices(u8, want_sw[i * 100 ..][0..100], sw[slot_i * 100 ..][0..100]);
++        try std.testing.expectEqualSlices(u8, want_ss[i * 3 ..][0..3], ss[slot_i * 3 ..][0..3]);
++    }
+ }
+diff --git a/zig/src/families/dsv41/engram_cache.zig b/zig/src/families/dsv41/engram_cache.zig
+index ac9df11..0e17218 100644
+--- a/zig/src/families/dsv41/engram_cache.zig
++++ b/zig/src/families/dsv41/engram_cache.zig
+@@ -98,3 +98,175 @@ test "a cached record is the one put, and a full set gives up its oldest fill" {
+     try std.testing.expectEqual(@as(u64, 4), c.hits.load(.monotonic));
+     try std.testing.expectError(error.CacheTooSmall, Cache.init(a, 7, 4, 2));
+ }
++
++/// L4c: thread-safe fixed-cap 8-way set-associative true-LRU cache of unpacked FP8 Engram rows (row_w + row_s bytes),
++/// charging data + keys + age + locks strictly within the byte budget (0 B disk).
++pub const LruCache = struct {
++    pub const ways: usize = 8;
++
++    row_w: usize,
++    row_s: usize,
++    rec: usize,
++    sets: usize,
++    keys: []u64, // row id + 1 (0 = empty)
++    data: []u8, // [sets * ways * rec] contiguous [row_w, row_s]
++    age: []u8, // [sets * ways] exact LRU rank 0..ways-1 (0 = MRU, ways-1 = LRU)
++    locks: []std.atomic.Value(u32), // per-set spinlock
++    hits: std.atomic.Value(u64) = .init(0),
++    misses: std.atomic.Value(u64) = .init(0),
++
++    pub fn bytesPerSet(rec: usize) usize {
++        return ways * (rec + @sizeOf(u64) + @sizeOf(u8)) + @sizeOf(std.atomic.Value(u32));
++    }
++
++    /// Total heap bytes allocated across data, keys, age, and locks.
++    pub fn totalBytes(c: *const LruCache) usize {
++        return c.sets * bytesPerSet(c.rec);
++    }
++
++    /// Allocate a fixed-cap LRU cache whose total memory (data + metadata) is strictly `<= max_bytes`.
++    pub fn init(gpa: std.mem.Allocator, max_bytes: usize, row_w: usize, row_s: usize) !LruCache {
++        const rec = row_w + row_s;
++        if (rec == 0) return error.BadCache;
++        const sets = max_bytes / bytesPerSet(rec);
++        if (sets == 0) return error.CacheTooSmall;
++        const keys = try gpa.alloc(u64, sets * ways);
++        errdefer gpa.free(keys);
++        const data = try gpa.alloc(u8, sets * ways * rec);
++        errdefer gpa.free(data);
++        const age = try gpa.alloc(u8, sets * ways);
++        errdefer gpa.free(age);
++        const locks = try gpa.alloc(std.atomic.Value(u32), sets);
++        @memset(keys, 0);
++        for (0..sets) |s| {
++            for (0..ways) |w| age[s * ways + w] = @intCast(w);
++        }
++        @memset(locks, .init(0));
++        return .{
++            .row_w = row_w,
++            .row_s = row_s,
++            .rec = rec,
++            .sets = sets,
++            .keys = keys,
++            .data = data,
++            .age = age,
++            .locks = locks,
++        };
++    }
++
++    pub fn deinit(c: *LruCache, gpa: std.mem.Allocator) void {
++        gpa.free(c.keys);
++        gpa.free(c.data);
++        gpa.free(c.age);
++        gpa.free(c.locks);
++        c.* = undefined;
++    }
++
++    fn lock(c: *LruCache, s: usize) void {
++        while (c.locks[s].cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++    }
++
++    fn unlock(c: *LruCache, s: usize) void {
++        c.locks[s].store(0, .release);
++    }
++
++    fn touchLocked(c: *LruCache, s: usize, w: usize) void {
++        const base = s * ways;
++        const prev = c.age[base + w];
++        if (prev == 0) return;
++        for (0..ways) |i| {
++            if (c.age[base + i] < prev) c.age[base + i] += 1;
++        }
++        c.age[base + w] = 0;
++    }
++
++    /// Look up `id`; on hit copies `row_w` into `out_w` and `row_s` into `out_s` and marks MRU.
++    pub fn getSplit(c: *LruCache, id: u64, out_w: []u8, out_s: []u8) bool {
++        const s: usize = @intCast(id % c.sets);
++        c.lock(s);
++        defer c.unlock(s);
++        const base = s * ways;
++        for (0..ways) |w| {
++            const k = base + w;
++            if (c.keys[k] == id + 1) {
++                const src = c.data[k * c.rec ..][0..c.rec];
++                @memcpy(out_w[0..c.row_w], src[0..c.row_w]);
++                @memcpy(out_s[0..c.row_s], src[c.row_w..c.rec]);
++                c.touchLocked(s, w);
++                _ = c.hits.fetchAdd(1, .monotonic);
++                return true;
++            }
++        }
++        _ = c.misses.fetchAdd(1, .monotonic);
++        return false;
++    }
++
++    /// Insert or refresh `id` with `(w_bytes, s_bytes)`, evicting the empty slot or true LRU way.
++    pub fn putSplit(c: *LruCache, id: u64, w_bytes: []const u8, s_bytes: []const u8) void {
++        const s: usize = @intCast(id % c.sets);
++        c.lock(s);
++        defer c.unlock(s);
++        const base = s * ways;
++        var victim: usize = 0;
++        var found_empty = false;
++        var oldest_age: u8 = 0;
++        for (0..ways) |w| {
++            const k = base + w;
++            if (c.keys[k] == id + 1) {
++                c.touchLocked(s, w);
++                return;
++            }
++            if (!found_empty) {
++                if (c.keys[k] == 0) {
++                    victim = w;
++                    found_empty = true;
++                } else if (c.age[k] >= oldest_age) {
++                    oldest_age = c.age[k];
++                    victim = w;
++                }
++            }
++        }
++        const kv = base + victim;
++        const dst = c.data[kv * c.rec ..][0..c.rec];
++        @memcpy(dst[0..c.row_w], w_bytes[0..c.row_w]);
++        @memcpy(dst[c.row_w..c.rec], s_bytes[0..c.row_s]);
++        c.keys[kv] = id + 1;
++        c.touchLocked(s, victim);
++    }
++};
++
++test "L4c LruCache enforces strict byte budget, evicts true LRU, and preserves split w/s bytes" {
++    const a = std.testing.allocator;
++    const budget = 3 * LruCache.bytesPerSet(12) + 50; // enough for exactly 3 sets
++    var c = try LruCache.init(a, budget, 10, 2);
++    defer c.deinit(a);
++    try std.testing.expectEqual(@as(usize, 3), c.sets);
++    try std.testing.expect(c.totalBytes() <= budget);
++
++    // Fill set 0 (ids 0, 3, 6, 9, 12, 15, 18, 21) -> all 8 ways full
++    var w: [10]u8 = undefined;
++    var sc: [2]u8 = undefined;
++    for (0..8) |i| {
++        const id: u64 = i * 3;
++        @memset(&w, @intCast(10 + i));
++        @memset(&sc, @intCast(100 + i));
++        c.putSplit(id, &w, &sc);
++    }
++    // Touch id=0 (making it MRU; id=3 becomes the LRU victim!)
++    var got_w: [10]u8 = undefined;
++    var got_s: [2]u8 = undefined;
++    try std.testing.expect(c.getSplit(0, &got_w, &got_s));
++    try std.testing.expectEqual(@as(u8, 10), got_w[0]);
++    try std.testing.expectEqual(@as(u8, 100), got_s[0]);
++
++    // Insert 9th key into set 0 (id=24): must evict id=3 (LRU), NOT id=0!
++    @memset(&w, 99);
++    @memset(&sc, 222);
++    c.putSplit(24, &w, &sc);
++    try std.testing.expect(!c.getSplit(3, &got_w, &got_s));
++    try std.testing.expect(c.getSplit(0, &got_w, &got_s));
++    try std.testing.expect(c.getSplit(24, &got_w, &got_s));
++    try std.testing.expectEqual(@as(u8, 99), got_w[9]);
++    try std.testing.expectEqual(@as(u8, 222), got_s[1]);
++    try std.testing.expectError(error.CacheTooSmall, LruCache.init(a, LruCache.bytesPerSet(12) - 1, 10, 2));
++}
+diff --git a/zig/src/families/dsv41/engram_gpu.zig b/zig/src/families/dsv41/engram_gpu.zig
+index dfa3cb5..60dd934 100644
+--- a/zig/src/families/dsv41/engram_gpu.zig
++++ b/zig/src/families/dsv41/engram_gpu.zig
+@@ -6,11 +6,16 @@ const cuda = @import("cuda");
+ pub const Kernels = struct {
+     module: cuda.Module,
+     decode: cuda.Function,
++    decode_split: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
+         var m = try cuda.Module.load(d, image);
+         errdefer m.unload();
+-        return .{ .module = m, .decode = try m.function("tf_dse_decode_kernel") };
++        return .{
++            .module = m,
++            .decode = try m.function("tf_dse_decode_kernel"),
++            .decode_split = try m.function("tf_dse_decode_split_kernel"),
++        };
+     }
+ 
+     pub fn unload(k: *Kernels) void {
+@@ -33,4 +38,18 @@ pub const Kernels = struct {
+         a.add(@as(c_int, @intCast(dim)));
+         try cuda.launch.launch(k.decode, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, s, &a);
+     }
++
++    /// L4c: decode split FP8 weight rows `w` ([m, dim]) and E8M0 scales `sc` ([m, dim / 32]) into bf16 `out` ([m, dim]).
++    pub fn decodeSplit(k: *const Kernels, s: cuda.Stream, w: u64, sc: u64, out: u64, m: usize, dim: usize) !void {
++        const total = m * dim;
++        if (total == 0) return;
++        if (dim % 32 != 0) return error.BadEngramRows;
++        var a: cuda.Args = .{};
++        a.add(w);
++        a.add(sc);
++        a.add(out);
++        a.add(@as(c_int, @intCast(m)));
++        a.add(@as(c_int, @intCast(dim)));
++        try cuda.launch.launch(k.decode_split, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, s, &a);
++    }
+ };
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 0b90b25..e738178 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -32,6 +32,8 @@ const max_rows = round.max_rows;
+ 
+ /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
+ pub const window_rows = 6;
++/// Widest solo unmasked verbatim copy-burst window (fits inside existing ring_extra=16 window ring and 64-slot raw ring).
++pub const max_copy_rows: u32 = 16;
+ 
+ /// The image rows a fill_images frame carries at most.
+ pub const image_piece = 32 << 10;
+@@ -414,9 +416,18 @@ pub const Lanes = struct {
+     first_row: []f32 = &.{},
+     first_of: ?*const lanes.Stream = null,
+     masked: []f32 = &.{},
++    copy_rows: u32 = max_copy_rows, // solo unmasked verbatim copy cap (TF_DS_COPY_ROWS, default 16, 0 -> 6)
++    suppress_copy_pass: bool = true, // skip redundant solo DSpark pass on cached copy hit (0 when TF_DS_COPY_ROWS=0 or TF_DS_COPY_SUPPRESS=0)
+ 
+     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
+-        var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
++        const cr = copyRowsEnv();
++        var ln: Lanes = .{
++            .gpa = gpa,
++            .m = m,
++            .peer = if (m.world > 1) m.peer() else null,
++            .copy_rows = cr.rows,
++            .suppress_copy_pass = copySuppressEnv(cr.enabled),
++        };
+         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
+         const t = m.round_ms;
+         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
+@@ -471,6 +482,8 @@ pub const Lanes = struct {
+         const drafting = self.m.drafting();
+         return .{
+             .exact_width = window_rows,
++            .copy_width = self.copy_rows,
++            .suppress_copy_pass = self.suppress_copy_pass,
+             .gpu_tokens = false,
+             .mtp = drafting,
+             .speculate = drafting,
+@@ -491,6 +504,23 @@ pub const Lanes = struct {
+         };
+     }
+ 
++    /// TF_DS_COPY_ROWS=N (default 16, clamped to window_rows..16; 0 disables solo copy widening & pass suppression).
++    fn copyRowsEnv() struct { rows: u32, enabled: bool } {
++        const v = std.c.getenv("TF_DS_COPY_ROWS") orelse return .{ .rows = max_copy_rows, .enabled = true };
++        const raw = std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(v), " "), 10) catch return .{ .rows = max_copy_rows, .enabled = true };
++        if (raw == 0) return .{ .rows = window_rows, .enabled = false };
++        return .{ .rows = @max(window_rows, @min(raw, max_copy_rows)), .enabled = true };
++    }
++
++    /// TF_DS_COPY_SUPPRESS=0 disables solo DSpark pass suppression on cached copy hits (default: follows copy_rows enabled).
++    fn copySuppressEnv(default_on: bool) bool {
++        const v = std.c.getenv("TF_DS_COPY_SUPPRESS") orelse return default_on;
++        const s = std.mem.trim(u8, std.mem.span(v), " ");
++        if (std.mem.eql(u8, s, "0")) return false;
++        if (std.mem.eql(u8, s, "1")) return true;
++        return default_on;
++    }
++
+     /// TF_DS_PREPASS=1: the decode plan's A2 pre-pass choice (core/lanes/depth.zig Rule.prepassSelect). Unset or any other value: off.
+     fn prepassOn() bool {
+         const v = std.c.getenv("TF_DS_PREPASS") orelse return false;
+@@ -882,7 +912,8 @@ pub const Lanes = struct {
+             if (w.parents != null) return error.TreesNotBuilt;
+             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+             const rows = w.rows();
+-            if (rows > window_rows) return error.WindowTooWide;
++            const row_limit: usize = if (w.copy and windows.len == 1 and w.masks.len == 0 and w.held == 0) self.copy_rows else window_rows;
++            if (rows > row_limit) return error.WindowTooWide;
+             const start: usize = @intCast(w.stream.cache_len);
+             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
+             if (w.held > l.nheld) return error.HeldMismatch;
+@@ -893,35 +924,16 @@ pub const Lanes = struct {
+             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
+             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
+         }
+-        const t0 = m.now();
+-        if (try self.begin(.verify)) {
+-            try self.wire.int(gpa, u32, @intCast(windows.len));
+-            for (wins[0..windows.len]) |w| {
+-                try self.wire.int(gpa, u32, @intCast(w.slot));
+-                try self.wire.int(gpa, u64, w.base);
+-                try self.wire.int(gpa, u64, w.end);
+-                try self.wire.int(gpa, u64, w.start);
+-                try self.wire.int(gpa, u8, @intFromBool(w.absorb));
+-                try self.wire.ids(gpa, w.ids);
+-            }
+-            try self.flush();
+-        }
+-        const t1 = m.now();
+-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verify(rows, self.built.absorb[0..windows.len]);
+-        const t2 = m.now();
+-        // every row greedy and none masked: the device's argmax (R tokens back); else the logits for the host's draws
++        // L4b-exact: decide exact local argmax / top-K vs full-logits head reduction before broadcasting .verify.
++        // Grammar-masked rows stay strictly on the existing full-logits path.
+         var greedy = !masked;
+         for (windows) |w| {
+             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                 greedy = false;
+             };
+         }
+-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-        // Track B (TF_DS_SAMPLE_CAND=1): a sampled round's rows as their first candidates from the GPU (the host's
+-        // draws read only those; sampling.sampleCandidates), the whole logits only when a row needs them
+         var cand_count: usize = 0;
+-        if (!greedy and !masked and candOn()) { // a masked row is drawn from its whole row
++        if (!greedy and !masked and (m.head_local_topk or candOn())) {
+             cand_count = 1;
+             for (windows) |w| if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                 if (sm.top_k == 0 or sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }) > sampling.max_candidates) {
+@@ -931,7 +943,44 @@ pub const Lanes = struct {
+                 cand_count = @max(cand_count, sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
+             };
+         }
+-        const cand = if (cand_count > 0) try m.roundCandidates(rows.ids.len, cand_count) else null;
++        const head_mode: round.HeadMode = if (!m.head_local_topk or masked)
++            .full
++        else if (greedy)
++            .greedy_local
++        else if (cand_count > 0)
++            .topk_local
++        else
++            .full;
++        const wire_cand: u8 = if (head_mode == .topk_local) @intCast(cand_count) else 0;
++        const t0 = m.now();
++        if (try self.begin(.verify)) {
++            try self.wire.int(gpa, u8, @intFromEnum(head_mode));
++            try self.wire.int(gpa, u8, wire_cand);
++            try self.wire.int(gpa, u32, @intCast(windows.len));
++            for (wins[0..windows.len]) |w| {
++                try self.wire.int(gpa, u32, @intCast(w.slot));
++                try self.wire.int(gpa, u64, w.base);
++                try self.wire.int(gpa, u64, w.end);
++                try self.wire.int(gpa, u64, w.start);
++                try self.wire.int(gpa, u8, @intFromBool(w.absorb));
++                try self.wire.ids(gpa, w.ids);
++            }
++            try self.flush();
++        }
++        const t1 = m.now();
++        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
++        try m.verify(rows, self.built.absorb[0..windows.len], head_mode, cand_count);
++        const t2 = m.now();
++        const tokens: []const u32 = if (greedy)
++            (if (head_mode == .greedy_local) try m.roundArgmaxLocal(rows.ids.len) else try m.roundArgmax(rows.ids.len))
++        else
++            &.{};
++        const cand = if (head_mode == .topk_local and !m.head_local_fallback)
++            try m.roundCandidatesLocal(rows.ids.len, cand_count)
++        else if (head_mode == .full and cand_count > 0 and candOn())
++            try m.roundCandidates(rows.ids.len, cand_count)
++        else
++            null;
+         var whole = cand == null;
+         if (cand) |cd| for (cd.flags) |fl| {
+             whole = whole or fl != 0;
+@@ -1301,6 +1350,14 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
+                 _ = m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay) catch |err| refused(err);
+             },
+             .verify => {
++                const head_mode: round.HeadMode = switch (try r.int(u8)) {
++                    0 => .full,
++                    1 => .greedy_local,
++                    2 => .topk_local,
++                    else => return error.BadFrame,
++                };
++                const cand_count: usize = try r.int(u8);
++                if (head_mode == .topk_local and (cand_count == 0 or cand_count > sampling.max_candidates)) return error.BadFrame;
+                 const nw = try r.int(u32);
+                 if (nw == 0 or nw > max_streams) return error.BadFrame;
+                 var wins: [max_streams]Win = undefined;
+@@ -1314,7 +1371,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
+                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
+                 }
+                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
+-                m.verify(rows, built.absorb[0..nw]) catch |err| refused(err);
++                m.verify(rows, built.absorb[0..nw], head_mode, cand_count) catch |err| refused(err);
+                 if (m.prof) {
+                     follow_prof.rounds += 1;
+                     follow_prof.enqueue += m.t_enqueue;
+@@ -1598,3 +1655,65 @@ test "L1a Guardrail 5: chunkStepSize respects alone, first chunk, marks, image s
+     try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(6144, 0, len, last_end, no_marks, &spans, 4096, true)); // 6144..8192
+     try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(8192, 0, len, last_end, no_marks, &spans, 4096, true)); // 8192..12288
+ }
++
++test "L3 ring-wrap boundary: 16-row copy window never clobbers window ring (144) or ratio-2 raw ring (64)" {
++    const prompt_mod = @import("prompt.zig");
++    const window: usize = 128;
++    const ring_rows: usize = window + prompt_mod.ring_extra; // 144
++    const raw_rows: usize = prompt_mod.raw_rows; // 64
++    const W: usize = max_copy_rows; // 16
++    try std.testing.expectEqual(@as(usize, 144), ring_rows);
++    try std.testing.expectEqual(@as(usize, 64), raw_rows);
++    try std.testing.expectEqual(@as(usize, 16), W);
++    // Test across wrap boundaries (including start = 127, 128, 143, 144, 10000)
++    for ([_]usize{ 0, 1, 63, 64, 127, 128, 130, 143, 144, 287, 10000 }) |start| {
++        const lo = start -| (window - 1);
++        var seen_ring: [ring_rows]bool = @splat(false);
++        for (lo..start + W) |pos| {
++            const slot = pos % ring_rows;
++            // Every live window position [lo .. start + W) must occupy a distinct slot in the 144-slot ring
++            try std.testing.expect(!seen_ring[slot]);
++            seen_ring[slot] = true;
++        }
++        // Ratio-2 raw ring: positions [(start & ~1) .. start + W) must occupy distinct slots in 64-slot raw ring
++        var seen_raw: [raw_rows]bool = @splat(false);
++        const raw_lo = start & ~@as(usize, 1);
++        for (raw_lo..start + W) |pos| {
++            const slot = pos % raw_rows;
++            try std.testing.expect(!seen_raw[slot]);
++            seen_raw[slot] = true;
++        }
++    }
++}
++
++test "L4b-exact verify wire frame carries head_mode and cand_count cleanly" {
++    const gpa = std.testing.allocator;
++    var w: Wire = .{};
++    defer w.deinit(gpa);
++    try w.begin(gpa, .verify, 42);
++    try w.int(gpa, u8, @intFromEnum(round.HeadMode.topk_local));
++    try w.int(gpa, u8, 58);
++    try w.int(gpa, u32, 1);
++    try w.int(gpa, u32, 0);
++    try w.int(gpa, u64, 0);
++    try w.int(gpa, u64, 4096);
++    try w.int(gpa, u64, 100);
++    try w.int(gpa, u8, 1);
++    try w.ids(gpa, &.{ 11, 22, 33 });
++
++    var r: Reader = .{ .b = w.buf.items };
++    try std.testing.expectEqual(@as(u8, @backingInt(Kind.verify)), try r.int(u8));
++    try std.testing.expectEqual(@as(u64, 42), try r.int(u64));
++    try std.testing.expectEqual(@as(u8, @intFromEnum(round.HeadMode.topk_local)), try r.int(u8));
++    try std.testing.expectEqual(@as(u8, 58), try r.int(u8));
++    try std.testing.expectEqual(@as(u32, 1), try r.int(u32));
++    try std.testing.expectEqual(@as(u32, 0), try r.int(u32));
++    try std.testing.expectEqual(@as(u64, 0), try r.int(u64));
++    try std.testing.expectEqual(@as(u64, 4096), try r.int(u64));
++    try std.testing.expectEqual(@as(u64, 100), try r.int(u64));
++    try std.testing.expectEqual(@as(u8, 1), try r.int(u8));
++    var got: std.ArrayList(i32) = .empty;
++    defer got.deinit(gpa);
++    try r.ids(gpa, &got);
++    try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, got.items);
++}
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 214d86d..63624e9 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -160,7 +160,8 @@ pub const Model = struct {
+     aio: ?*engram_aio.Aio = null,
+     paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
+     eh: ?prompt.EngramHost = null,
+-    erows: ?*engram_rows.Rows = null, // TF_DS_ENGRAM_PACKED: Engram's rows from packed shards (engram_rows.zig)
++    erows: ?*engram_rows.Rows = null,
++    edec: ?*prompt.DecodeEngram = null, // L4c: decode-only event-fenced pinned/GPU Engram + RAM LRU cache // TF_DS_ENGRAM_PACKED: Engram's rows from packed shards (engram_rows.zig)
+     host_pos: []i64,
+     ids64: []i64,
+     vocab: usize,
+@@ -198,6 +199,10 @@ pub const Model = struct {
+     // world 4: the 2D split's exchanges (prompt2d.zig, TP4's), with the RDMA rings when asked
+     two: ?prompt2d.Two = null,
+     rdma_rings: ?ring2d.Rings = null,
++    // L4b-exact (TF_DS_HEAD_LOCAL_TOPK, default 1, agreed across all ranks at startup): exact local argmax / top-K
++    // before all4 gather, eliminating the R >= 35 head RDMA-to-NCCL cliff on unmasked rows.
++    head_local_topk: bool = true,
++    head_local_fallback: bool = false,
+ 
+     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
+     /// and sets up every buffer. Needs `ctx` current on this thread.
+@@ -251,12 +256,15 @@ pub const Model = struct {
+         m.paio = null;
+         m.eh = null;
+         m.erows = null;
++        m.edec = null;
+         m.rdma_mod = null;
+         m.ring = null;
+         m.graphs = null;
+         m.pgraphs = null;
+         m.two = null;
+         m.rdma_rings = null;
++        m.head_local_topk = true;
++        m.head_local_fallback = false;
+         const d = ctx.d;
+         m.cfg = try Config.read(a, io, o.model_dir);
+         const c = &m.cfg;
+@@ -295,6 +303,7 @@ pub const Model = struct {
+         }
+         if (std.c.getenv("TF_DS_DRAFT_PROF")) |v| draft.dprof = v[0] == '1';
+         if (std.c.getenv("TF_DS_DRAFT_LINK")) |v| draft.pair_link = v[0] != '0';
++        if (std.c.getenv("TF_DS_MARKOV_RDMA")) |v| draft.markov_rdma = v[0] != '0';
+         if (std.c.getenv("TF_DS_CONF_CAL")) |v| {
+             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
+             draft.conf_cal[0] = std.fmt.parseFloat(f64, it.next() orelse "1") catch return error.BadConfCal;
+@@ -421,6 +430,10 @@ pub const Model = struct {
+         m.amax = try m.arena.take(round.max_rows * 4);
+         m.cand = try m.arena.take(round.max_rows * (sampling.max_candidates * 12 + 4));
+         m.eng.agree_flag = try m.arena.take(64); // G0.3: the graph captures' agreement byte
++        const want_head_local = if (std.c.getenv("TF_DS_HEAD_LOCAL_TOPK")) |v| v[0] != '0' else true;
++        m.head_local_topk = try m.eng.agreeAll(want_head_local);
++        draft.markov_rdma = try m.eng.agreeAll(draft.markov_rdma);
++        if (o.rank == 0) std.log.info("decode head_local_topk={s} markov_rdma={s}", .{ if (m.head_local_topk) "on" else "off", if (draft.markov_rdma) "on" else "off" });
+         if (o.graphs) m.graphs = round.Graphs.init(gpa);
+         if (o.side) try m.rd.useSide(&m.eng);
+         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+@@ -491,6 +504,28 @@ pub const Model = struct {
+                     .chunk_dev = try m.arena.take(chunk_rows * sl * rec),
+                 });
+                 eh.pk = m.erows;
++            } else {
++                // L4c: decode-only event-fenced double-buffered pinned/GPU Engram + unpacked fixed-cap RAM LRU cache.
++                // Prefill keeps its pageable eh.rows / wk_rows / ahead_rows; MXFP4 tables stay on CPU decodeRow.
++                const dec_gpu_on = if (std.c.getenv("TF_DS_DECODE_ENGRAM_GPU")) |v| v[0] != '0' else true;
++                if (dec_gpu_on) {
++                    const mem_mib: usize = if (std.c.getenv("TF_DS_ENGRAM_MEM_MIB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024 else 1024;
++                    const eh = &m.eh.?;
++                    const k = eh.hi - eh.lo;
++                    m.edec = try prompt.DecodeEngram.init(gpa, d, &m.arena, c, &m.tables.?, k, round.max_rows, mem_mib << 20);
++                    eh.dec = m.edec;
++                    if (o.rank == 0 and m.edec != null) {
++                        var cap_bytes: usize = 0;
++                        for (0..m.edec.?.n_layers) |lj| if (m.edec.?.caches[lj]) |ca| {
++                            cap_bytes += ca.totalBytes();
++                        };
++                        std.log.info("decode GPU Engram enabled: pinned=2x2x({d}+{d})B, ram_lru={d} MiB (0 B disk)", .{
++                            m.edec.?.max_m * m.edec.?.row_w,
++                            m.edec.?.max_m * m.edec.?.row_s,
++                            cap_bytes >> 20,
++                        });
++                    }
++                }
+             }
+         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
+ 
+@@ -526,6 +561,7 @@ pub const Model = struct {
+         m.rd.dropSide(&m.eng);
+         m.rd.dropPrefetch();
+         m.rd.dropPar();
++        if (m.edec) |dec| dec.deinit();
+         if (m.erows) |r| r.close();
+         if (m.aio) |x| x.deinit();
+         if (m.paio) |x| x.deinit();
+@@ -966,8 +1002,21 @@ pub const Model = struct {
+     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
+     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
+     /// overwrites them). absorb[i]: window i's stream drafts.
+-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
++    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, head_mode: round.HeadMode, cand_count: usize) !void {
+         const e = &m.eng;
++        const R = rows.ids.len;
++        const d = m.ctx.d;
++        const mc = sampling.max_candidates;
++        const cand_vals_dev = m.cand;
++        const cand_ids_dev = m.cand + round.max_rows * mc * 4;
++        const cand_flags_dev = cand_ids_dev + round.max_rows * mc * 8;
++        m.head_local_fallback = false;
++        m.rd.head_out = switch (head_mode) {
++            .full => .{ .mode = .full },
++            .greedy_local => .{ .mode = .greedy_local, .amax = m.amax },
++            .topk_local => .{ .mode = .topk_local, .cand_count = cand_count, .cand_vals = cand_vals_dev, .cand_ids = cand_ids_dev, .cand_flags = cand_flags_dev },
++        };
++        defer m.rd.head_out = .{};
+         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
+         const t0 = m.now();
+         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.pool_cap, null, if (m.graphs) |*g| g else null);
+@@ -978,7 +1027,6 @@ pub const Model = struct {
+             if (m.timer) |t| try t.finish();
+             if (m.rd.clk != 0) {
+                 var h: [1 + 2 * round.Round.max_clocks]u64 = undefined;
+-                const d = m.ctx.d;
+                 try d.check(d.api.cuMemcpyDtoH_v2(&h, m.rd.clk, h.len * 8), "cuMemcpyDtoH");
+                 const n = @min(h[0], round.Round.max_clocks);
+                 for (1..n) |i| {
+@@ -1003,6 +1051,22 @@ pub const Model = struct {
+         }
+         try m.stream.synchronize();
+         if (m.erows) |r| try r.roundCheck(); // a stream host step's failed read fails the round
++        if (head_mode == .topk_local) {
++            // Lockstep NaN / >2048-tie fallback on ALL ranks: rd.hl is intact, so all ranks materialize full logits together.
++            try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_flags, cand_flags_dev, R * 4), "cuMemcpyDtoH");
++            var fallback = false;
++            for (m.cand_flags[0..R]) |fl| {
++                if (fl != 0) {
++                    fallback = true;
++                    break;
++                }
++            }
++            if (fallback) {
++                try round.materializeLogits(e, &m.rd, null);
++                try m.stream.synchronize();
++                m.head_local_fallback = true;
++            }
++        }
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
+@@ -1045,9 +1109,18 @@ pub const Model = struct {
+         return m.amax_host[0..R];
+     }
+ 
++    /// L4b-exact: read back global argmax already merged into m.amax and synchronized inside verify.
++    pub fn roundArgmaxLocal(m: *Model, R: usize) ![]const u32 {
++        const d = m.ctx.d;
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, m.amax, R * 4), "cuMemcpyDtoH");
++        return m.amax_host[0..R];
++    }
++
++    pub const Candidates = struct { vals: []const f32, ids: []const i64, flags: []const i32 };
++
+     /// Track B: the round's first `count` candidates a row (sampling.topCandidates' set and order) on the host, from the
+     /// device's logits: vals and ids [R, count], flags [R] (non-zero: that row must be read whole, roundLogits).
+-    pub fn roundCandidates(m: *Model, R: usize, count: usize) !struct { vals: []const f32, ids: []const i64, flags: []const i32 } {
++    pub fn roundCandidates(m: *Model, R: usize, count: usize) !Candidates {
+         const d = m.ctx.d;
+         const mc = sampling.max_candidates;
+         const vals = m.cand;
+@@ -1061,6 +1134,17 @@ pub const Model = struct {
+         return .{ .vals = m.cand_vals[0 .. R * count], .ids = m.cand_ids[0 .. R * count], .flags = m.cand_flags[0..R] };
+     }
+ 
++    /// L4b-exact: read back global top-K candidates already merged and synchronized inside verify (flags already on host).
++    pub fn roundCandidatesLocal(m: *Model, R: usize, count: usize) !Candidates {
++        const d = m.ctx.d;
++        const mc = sampling.max_candidates;
++        const vals = m.cand;
++        const ids = m.cand + round.max_rows * mc * 4;
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_vals, vals, R * count * 4), "cuMemcpyDtoH");
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_ids, ids, R * count * 8), "cuMemcpyDtoH");
++        return .{ .vals = m.cand_vals[0 .. R * count], .ids = m.cand_ids[0 .. R * count], .flags = m.cand_flags[0..R] };
++    }
++
+     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+         const d = m.ctx.d;
+         try m.stream.synchronize();
+diff --git a/zig/src/families/dsv41/mx.zig b/zig/src/families/dsv41/mx.zig
+index fe5862f..4754c8d 100644
+--- a/zig/src/families/dsv41/mx.zig
++++ b/zig/src/families/dsv41/mx.zig
+@@ -231,6 +231,12 @@ pub const Kernels = struct {
+     // the decode tensor-core kernels (tf_dsn_dec_*): [kind][row groups 1, 2, 4, 8], kinds fp8, fp4, bf16 (DecArgs), gate /
+     // up (GuArgs), down (DnArgs); the cross-CTA split's counters (int zeros, each launch leaves them zero)
+     dec: [5][4]cuda.Function,
++    // L4c: routed-only RG=1 + shared-only RG={2,4,8} (indexed by decRg(r) - 1) for R > 8 MoE split
++    dec_gu_routed_r1: cuda.Function,
++    dec_dn_routed_r1: cuda.Function,
++    dec_gu_shared: [3]cuda.Function, // r2, r4, r8
++    dec_dn_shared: [3]cuda.Function, // r2, r4, r8
++    split_shared: bool, // TF_DS_MOE_SPLIT_SHARED (default 1; 0: single legacy dec_gu/dec_dn launch)
+     dec_group: cuda.Function, // a decode launch's grouping in one CTA
+     dec_quant: cuda.Function, // act_quant for decode launches (a programmatic dependent launch)
+     dec_l2pf: cuda.Function, // the active experts' down weights into L2 (beside the 2D exchange)
+@@ -271,11 +277,33 @@ pub const Kernels = struct {
+             dec[i][r] = try m.function(name);
+             try dec[i][r].allowDynamicShared(decShared(if (i < 3) dec_dense_cfg else if (i == 3) dec_gu_cfg else dec_experts_cfg, @as(usize, 1) << @intCast(r)));
+         };
++        const dec_gu_routed_r1 = try m.function("tf_dsn_dec_gu_routed_r1_kernel");
++        try dec_gu_routed_r1.allowDynamicShared(decShared(dec_gu_cfg, 1));
++        const dec_dn_routed_r1 = try m.function("tf_dsn_dec_dn_routed_r1_kernel");
++        try dec_dn_routed_r1.allowDynamicShared(decShared(dec_experts_cfg, 1));
++        var dec_gu_shared: [3]cuda.Function = undefined;
++        var dec_dn_shared: [3]cuda.Function = undefined;
++        for (0..3) |ri| {
++            const rg_val: usize = @as(usize, 2) << @intCast(ri);
++            var gb: [64]u8 = undefined;
++            const gname = try std.fmt.bufPrintSentinel(&gb, "tf_dsn_dec_gu_shared_r{d}_kernel", .{rg_val}, 0);
++            dec_gu_shared[ri] = try m.function(gname);
++            try dec_gu_shared[ri].allowDynamicShared(decShared(dec_gu_cfg, rg_val));
++            var db: [64]u8 = undefined;
++            const dname = try std.fmt.bufPrintSentinel(&db, "tf_dsn_dec_dn_shared_r{d}_kernel", .{rg_val}, 0);
++            dec_dn_shared[ri] = try m.function(dname);
++            try dec_dn_shared[ri].allowDynamicShared(decShared(dec_experts_cfg, rg_val));
++        }
+         var counters = try cuda.DeviceBuffer.alloc(d, dec_counters * 4);
+         errdefer counters.free();
+         try d.check(d.api.cuMemsetD32_v2(counters.ptr, 0, dec_counters), "cuMemsetD32");
+         return .{
+             .dec = dec,
++            .dec_gu_routed_r1 = dec_gu_routed_r1,
++            .dec_dn_routed_r1 = dec_dn_routed_r1,
++            .dec_gu_shared = dec_gu_shared,
++            .dec_dn_shared = dec_dn_shared,
++            .split_shared = if (std.c.getenv("TF_DS_MOE_SPLIT_SHARED")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true,
+             .dec_group = try m.function("tf_dsn_dec_group_kernel"),
+             .dec_quant = try m.function("tf_dsn_dec_quant_kernel"),
+             .dec_l2pf = try m.function("tf_dsn_dec_l2pf_kernel"),
+@@ -1203,7 +1231,14 @@ fn gateUpImpl(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weig
+             ga.add(b);
+             const tpc = dec_warps / (2 * dec_gu_ks);
+             const rg = decRg(r);
+-            return cuda.launch.launch(k.dec[3][rg], .{ .grid = .{ .x = @intCast(cdiv(nx.tiles * 2, tpc)), .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
++            const gx: u32 = @intCast(cdiv(nx.tiles * 2, tpc));
++            if (k.split_shared and r > 8 and ex.count > 1) {
++                // L4c: Launch 1 (shared-only, RG=2/4/8, grid.y=1, PDL behind dec_quant), then Launch 2
++                // (routed-only, RG=1, skips e == a.shared, MANDATORY .pdl = false on 2nd launch!).
++                try cuda.launch.launch(k.dec_gu_shared[rg - 1], .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
++                return cuda.launch.launch(k.dec_gu_routed_r1, .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, 1), .pdl = false }, s, &ga);
++            }
++            return cuda.launch.launch(k.dec[3][rg], .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
+         }
+         ga.add(a);
+         if (k.sab) return launch(k.gu_sab, s, .{ cdiv(nx.tiles * 32, 16), ny, 1 }, 256, &ga);
+@@ -1306,7 +1341,15 @@ fn downImpl(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc_mut: ?*Ex
+         da.add(b);
+         const tpc = dec_warps / dec_dn_ks;
+         const rg = decRg(r);
+-        try cuda.launch.launch(k.dec[4][rg], .{ .grid = .{ .x = @intCast(cdiv(n / 16, tpc)), .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
++        const gx: u32 = @intCast(cdiv(n / 16, tpc));
++        if (k.split_shared and r > 8 and ex.count > 1) {
++            // L4c: Launch 1 (shared-only, RG=2/4/8, grid.y=1, PDL behind dec_quant), then Launch 2
++            // (routed-only, RG=1, skips e == a.shared, MANDATORY .pdl = false on 2nd launch!).
++            try cuda.launch.launch(k.dec_dn_shared[rg - 1], .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
++            try cuda.launch.launch(k.dec_dn_routed_r1, .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, 1), .pdl = false }, s, &da);
++        } else {
++            try cuda.launch.launch(k.dec[4][rg], .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
++        }
+     } else if (split) {
+         if (k.sab) try launch(k.dn_sab, s, .{ cdiv(n, 16), ny, 1 }, 256, &args) else try launch(k.dn_gemv, s, .{ cdiv(n, 8), ny, 1 }, 256, &args);
+     } else if (pfExperts(k, sc, i, n, 0)) {
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 9fa4af8..ebc2c4a 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -41,6 +41,10 @@ pub const Ops = struct {
+     copy16: cuda.Function,
+     argmax_rows: cuda.Function,
+     top_cand_rows: cuda.Function,
++    local_argmax_rows: cuda.Function,
++    merge_argmax_rows: cuda.Function,
++    local_top_cand_rows: cuda.Function,
++    merge_top_cand_rows: cuda.Function,
+     gpu_clock: cuda.Function,
+     rest_group: cuda.Function,
+     remap_picks: cuda.Function,
+@@ -76,6 +80,10 @@ pub const Ops = struct {
+             .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
+             .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
+             .top_cand_rows = try fm.function("tf_ds_top_cand_rows_kernel"),
++            .local_argmax_rows = try fm.function("tf_ds_local_argmax_rows_kernel"),
++            .merge_argmax_rows = try fm.function("tf_ds_merge_argmax_rows_kernel"),
++            .local_top_cand_rows = try fm.function("tf_ds_local_top_cand_rows_kernel"),
++            .merge_top_cand_rows = try fm.function("tf_ds_merge_top_cand_rows_kernel"),
+             .gpu_clock = try fm.function("tf_ds_clock_kernel"),
+             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
+             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
+@@ -320,6 +328,65 @@ pub const Ops = struct {
+         try go(o.top_cand_rows, s, rows, 1024, &a);
+     }
+ 
++    /// 16B-aligned uint32 words per row for `localTopCandRows`: 2 header words + 2 * count payload words, rounded up to 4.
++    pub fn localCandPktU32(count: usize) usize {
++        return ((2 * count + 2 + 3) / 4) * 4;
++    }
++
++    /// L4b-exact: per-rank local argmax over shard [rows, n] (global ids vocab_lo..vocab_lo+n-1) into pkt [rows, 4] u32 (16 B/row).
++    pub fn localArgmaxRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, vocab_lo: usize, rows: usize, pkt: u64) !void {
++        if (rows == 0 or n == 0) return;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(@as(u64, ld));
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(vocab_lo)));
++        a.add(pkt);
++        try go(o.local_argmax_rows, s, rows, 1024, &a);
++    }
++
++    /// L4b-exact: merge gathered [world, rows, 4] u32 local argmax packets into exact global [rows] u32.
++    pub fn mergeArgmaxRows(o: *const Ops, s: cuda.Stream, gathered: u64, world: usize, rows: usize, out: u64) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        a.add(gathered);
++        a.add(@as(c_int, @intCast(world)));
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(out);
++        try go(o.merge_argmax_rows, s, blocks(rows, 256), 256, &a);
++    }
++
++    /// L4b-exact: per-rank exact local top-K (K <= 64) over shard [rows, n] into pkt [rows, pkt_u32] u32 (16B-aligned).
++    pub fn localTopCandRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, vocab_lo: usize, rows: usize, count: usize, pkt_u32: usize, pkt: u64) !void {
++        if (rows == 0 or n == 0) return;
++        if (count == 0 or count > 64) return error.TooManyCandidates;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(@as(u64, ld));
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(vocab_lo)));
++        a.add(@as(c_int, @intCast(count)));
++        a.add(@as(c_int, @intCast(pkt_u32)));
++        a.add(pkt);
++        try go(o.local_top_cand_rows, s, rows, 1024, &a);
++    }
++
++    /// L4b-exact: exact K-way merge of gathered [world, rows, pkt_u32] local top-K packets into [rows, count] vals/ids & flags.
++    pub fn mergeTopCandRows(o: *const Ops, s: cuda.Stream, gathered: u64, world: usize, rows: usize, count: usize, pkt_u32: usize, vals: u64, ids: u64, flags: u64) !void {
++        if (rows == 0) return;
++        if (count == 0 or count > 64 or world == 0 or world > 8) return error.TooManyCandidates;
++        var a: cuda.Args = .{};
++        a.add(gathered);
++        a.add(@as(c_int, @intCast(world)));
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(count)));
++        a.add(@as(c_int, @intCast(pkt_u32)));
++        a.add(vals);
++        a.add(ids);
++        a.add(flags);
++        try go(o.merge_top_cand_rows, s, rows, 32, &a);
++    }
++
+     /// A parity split's rest grouping (experts2d _rest_group_kernel): the places of (uids, count, members [maxu, maxm])
+     /// whose expert's rest this pair computes, in order, into (ruids, rcount, rmembers).
+     pub fn restGroup(o: *const Ops, s: cuda.Stream, uids: u64, count: u64, members: u64, owner: u64, mine: u32, ruids: u64, rcount: u64, rmembers: u64, maxu: usize, maxm: usize) !void {
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index b79f298..8b7b0a2 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -29,6 +29,8 @@ const comm = @import("comm.zig");
+ const engram = @import("engram.zig");
+ const engram_io = @import("engram_io.zig");
+ const engram_aio = @import("engram_aio.zig");
++const engram_cache = @import("engram_cache.zig");
++const engram_gpu = @import("engram_gpu.zig");
+ const engram_rows = @import("engram_rows.zig");
+ const exact = @import("exact.zig");
+ const tri_index = @import("tri_index.zig");
+@@ -1476,6 +1478,136 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
+     }
+ }
+ 
++/// L4c: Decode-only double-buffered pinned host staging + per-slot CUDA event fencing + GPU FP8->BF16 decode +
++/// fixed-cap thread-safe RAM LRU cache (0 B disk). Keeps prefill's pageable `eh.rows` / `eh.wk_rows` / `eh.ahead_rows`
++/// completely untouched and leaves MXFP4 tables on the existing CPU `engram.decodeRow` path.
++pub const DecodeEngram = struct {
++    pub const Slot = struct {
++        host_w: cuda.HostBuffer,
++        host_s: cuda.HostBuffer,
++        dma_done: cuda.Event,
++        in_use: bool = false,
++    };
++
++    gpa: std.mem.Allocator,
++    gpu: engram_gpu.Kernels,
++    n_layers: usize,
++    k: usize,
++    row_w: usize,
++    row_s: usize,
++    dim: usize,
++    max_m: usize,
++    slots: [2][2]Slot = undefined,
++    cur_buf: [2]u1 = .{ 0, 0 },
++    active_buf: [2]u1 = .{ 0, 0 },
++    dev_w: [2]u64 = .{ 0, 0 },
++    dev_s: [2]u64 = .{ 0, 0 },
++    caches: [2]?engram_cache.LruCache = .{ null, null },
++    miss_ids: [2][]i64 = .{ &.{}, &.{} },
++    miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
++    miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
++    miss_n: [2]usize = .{ 0, 0 },
++
++    /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
++    pub fn init(
++        gpa: std.mem.Allocator,
++        d: *const cuda.Driver,
++        arena: *Arena,
++        c: *const Config,
++        tables: *const engram_io.Tables,
++        k: usize,
++        max_rows: usize,
++        cache_bytes: usize,
++    ) !?*DecodeEngram {
++        const layers = c.engram_layers.slice();
++        const n_layers = @min(2, layers.len);
++        if (n_layers == 0 or k == 0 or max_rows == 0 or !cuda.kernels.available) return null;
++        // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
++        var row_w: usize = 0;
++        var row_s: usize = 0;
++        var dim: usize = 0;
++        for (0..n_layers) |j| {
++            const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
++            if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
++            if (j == 0) {
++                row_w = tbl.row_w;
++                row_s = tbl.row_s;
++                dim = tbl.dim();
++            } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
++                return null;
++            }
++        }
++        const dec = try gpa.create(DecodeEngram);
++        errdefer gpa.destroy(dec);
++        dec.* = .{
++            .gpa = gpa,
++            .gpu = try engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram),
++            .n_layers = n_layers,
++            .k = k,
++            .row_w = row_w,
++            .row_s = row_s,
++            .dim = dim,
++            .max_m = max_rows * k,
++        };
++        errdefer dec.gpu.unload();
++        var init_slots: usize = 0;
++        errdefer {
++            for (0..init_slots) |idx| {
++                const lj = idx / 2;
++                const b = idx % 2;
++                dec.slots[lj][b].dma_done.deinit();
++                dec.slots[lj][b].host_s.free();
++                dec.slots[lj][b].host_w.free();
++            }
++            for (0..n_layers) |lj| {
++                if (dec.caches[lj]) |*ca| ca.deinit(gpa);
++                if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
++                if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
++                if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
++            }
++        }
++        const per_layer_cache = cache_bytes / n_layers;
++        for (0..n_layers) |j| {
++            dec.dev_w[j] = try arena.take(dec.max_m * row_w);
++            dec.dev_s[j] = try arena.take(dec.max_m * row_s);
++            dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
++            dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
++            dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
++            for (0..2) |b| {
++                var hw = try cuda.HostBuffer.alloc(d, dec.max_m * row_w);
++                errdefer hw.free();
++                var hs = try cuda.HostBuffer.alloc(d, dec.max_m * row_s);
++                errdefer hs.free();
++                const ev = try cuda.Event.init(d, false);
++                dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false };
++                init_slots += 1;
++            }
++            if (per_layer_cache > 0) {
++                dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
++            }
++        }
++        return dec;
++    }
++
++    pub fn deinit(dec: *DecodeEngram) void {
++        const gpa = dec.gpa;
++        for (0..dec.n_layers) |j| {
++            for (0..2) |b| {
++                if (dec.slots[j][b].in_use) dec.slots[j][b].dma_done.synchronize() catch {};
++                dec.slots[j][b].dma_done.deinit();
++                dec.slots[j][b].host_s.free();
++                dec.slots[j][b].host_w.free();
++            }
++            if (dec.caches[j]) |*ca| ca.deinit(gpa);
++            gpa.free(dec.miss_ids[j]);
++            gpa.free(dec.miss_dst_w[j]);
++            gpa.free(dec.miss_dst_s[j]);
++        }
++        dec.gpu.unload();
++        gpa.destroy(dec);
++    }
++};
++
+ /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
+ /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
+ pub const EngramHost = struct {
+@@ -1538,6 +1670,7 @@ pub const EngramHost = struct {
+     wk_start: usize = 0, // its first chunk's start
+     use_rows: ?[]u16 = null, // engramApply's rows when the worker read them
+     use_stage: ?*engram_rows.Stage = null, // its records instead with packed shards (engramWorkerStage)
++    dec: ?*DecodeEngram = null, // L4c: decode-only event-fenced pinned/GPU Engram + RAM LRU cache (prefill untouched)
+ 
+     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
+         const cols = hasher.cols();
+diff --git a/zig/src/families/dsv41/prompt2d.zig b/zig/src/families/dsv41/prompt2d.zig
+index aa76081..a2506bf 100644
+--- a/zig/src/families/dsv41/prompt2d.zig
++++ b/zig/src/families/dsv41/prompt2d.zig
+@@ -369,6 +369,13 @@ pub const Two = struct {
+         }
+     }
+ 
++    /// 4-rank all-gather of equal-sized 16B-aligned rows `[n, row_bytes]` -> `[4, n, row_bytes]` in NCCL rank order:
++    /// routes over `all4` RDMA ring when open and packet fits (`<= ring_bytes`), else falls back cleanly to NCCL.
++    pub fn allGather4(t: *const Two, e: *const prompt.Engine, src: u64, dst: u64, n: usize, row_bytes: usize) !void {
++        if (t.rings) |rs| if (try ringed(rs.allGatherOrdered(e.s, src, dst, n, row_bytes, t.nccl))) return;
++        try e.comm.allGather(src, dst, n * row_bytes, .u8, e.s);
++    }
++
+     /// TF_DS_PAIR_SUM, resolved once for the whole world: every rank sends its setting, its node order (TF_DS_2D_ORDER,
+     /// as `nccl`), its gather widths (`ow`), whether both its partners (the TP2 partner, node ^ 1, and the other
+     /// pair's same TP2 rank, node ^ 2) are ring neighbours with a link, and whether its RDMA rings are enabled. Every
+diff --git a/zig/src/families/dsv41/ring2d.zig b/zig/src/families/dsv41/ring2d.zig
+index ed253b2..5b72bd4 100644
+--- a/zig/src/families/dsv41/ring2d.zig
++++ b/zig/src/families/dsv41/ring2d.zig
+@@ -122,6 +122,30 @@ pub const Rings = struct {
+         for (0..2) |rr| dsts[rr] = .{ .ptr = dst + rr * rows * width * esize, .row4 = try float4s(width * esize), .stride4 = try float4s(width * esize) };
+         try rs.pair.gatherInto(stream, src, @intCast(rows), try float4s(width * esize), &dsts);
+     }
++
++    /// Compute the 4 RDMA gather destinations in NCCL rank order (`nccl[q]` is the NCCL rank of 2D node `q`),
++    /// producing a layout bit-identical to 4-rank NCCL `allGather` under any `TF_DS_2D_ORDER` permutation.
++    pub fn orderedGatherDsts(dst: u64, rows: usize, row_bytes: usize, nccl: [4]u32) ![4]rdma.Ring.Dst {
++        const row4 = try float4s(row_bytes);
++        const slot_bytes: u64 = @as(u64, rows) * @as(u64, row_bytes);
++        var dsts: [4]rdma.Ring.Dst = undefined;
++        for (0..4) |q| {
++            if (nccl[q] >= 4) return error.BadOrder;
++            dsts[q] = .{
++                .ptr = dst + @as(u64, nccl[q]) * slot_bytes,
++                .row4 = row4,
++                .stride4 = row4,
++            };
++        }
++        return dsts;
++    }
++
++    /// All-gather equal-sized 16B-aligned rows from all 4 nodes over `all4` RDMA, writing 2D node `q`'s rows
++    /// at slot `nccl[q]` (`[4, rows, row_bytes]`), matching NCCL `allGather` rank order bit-for-bit.
++    pub fn allGatherOrdered(rs: *const Rings, stream: cuda.Stream, src: u64, dst: u64, rows: usize, row_bytes: usize, nccl: [4]u32) !void {
++        const dsts = try orderedGatherDsts(dst, rows, row_bytes, nccl);
++        try rs.all4.gatherInto(stream, src, @intCast(rows), dsts[rs.g].row4, &dsts);
++    }
+ };
+ 
+ /// Where node q's word j of part `kind` lands, for the checks: (TP2 rank, pair) of the node owning it.
+@@ -136,3 +160,34 @@ test "a 2D node's ring ranks and members" {
+     try std.testing.expectError(error.NotFloat4, Rings.float4s(10));
+     try std.testing.expectEqual(@as(u32, 640), try Rings.float4s(2560 * 4));
+ }
++
++test "L4a allGatherOrdered maps 2D nodes to exact NCCL slots under 0,1,3,2 and 0,3,1,2" {
++    const base: u64 = 0x10000;
++    const rows: usize = 8;
++    const row_bytes: usize = 16; // MarkovGather float4 per row
++    const slot_bytes: u64 = rows * row_bytes;
++
++    // TF_DS_2D_ORDER=0,1,3,2 -> nccl = {0, 1, 3, 2}
++    const d1 = try Rings.orderedGatherDsts(base, rows, row_bytes, .{ 0, 1, 3, 2 });
++    try std.testing.expectEqual(base + 0 * slot_bytes, d1[0].ptr);
++    try std.testing.expectEqual(base + 1 * slot_bytes, d1[1].ptr);
++    try std.testing.expectEqual(base + 3 * slot_bytes, d1[2].ptr);
++    try std.testing.expectEqual(base + 2 * slot_bytes, d1[3].ptr);
++    for (d1) |x| {
++        try std.testing.expectEqual(@as(u32, 1), x.row4);
++        try std.testing.expectEqual(@as(u64, 1), x.stride4);
++    }
++
++    // TF_DS_2D_ORDER=0,3,1,2 -> nccl = {0, 2, 3, 1}
++    const d2 = try Rings.orderedGatherDsts(base, 48, 528, .{ 0, 2, 3, 1 });
++    const k64_slot: u64 = 48 * 528;
++    try std.testing.expectEqual(base + 0 * k64_slot, d2[0].ptr);
++    try std.testing.expectEqual(base + 2 * k64_slot, d2[1].ptr);
++    try std.testing.expectEqual(base + 3 * k64_slot, d2[2].ptr);
++    try std.testing.expectEqual(base + 1 * k64_slot, d2[3].ptr);
++    try std.testing.expectEqual(@as(u32, 33), d2[0].row4);
++
++    // Reject unaligned rows and invalid ranks
++    try std.testing.expectError(error.NotFloat4, Rings.orderedGatherDsts(base, 4, 12, .{ 0, 1, 3, 2 }));
++    try std.testing.expectError(error.BadOrder, Rings.orderedGatherDsts(base, 4, 16, .{ 0, 1, 4, 2 }));
++}
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index e8d5dd4..34bf227 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -96,6 +96,22 @@ pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+ const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
+ const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
+ 
++/// L4b-exact: how the round's lm_head output `rd.hl` is reduced and gathered across ranks after Stretch 2's graph.
++pub const HeadMode = enum(u8) {
++    full = 0, // full-logits gather into rd.logits (grammar-masked, probe, top_k=0/large, or TF_DS_HEAD_LOCAL_TOPK=0)
++    greedy_local = 1, // exact local argmax -> 16 B/row allGather -> merge into amax
++    topk_local = 2, // exact local top-K (K <= 64) -> <=528 B/row allGather -> merge into cand_{vals,ids,flags}
++};
++
++pub const HeadOut = struct {
++    mode: HeadMode = .full,
++    cand_count: usize = 0,
++    amax: u64 = 0,
++    cand_vals: u64 = 0,
++    cand_ids: u64 = 0,
++    cand_flags: u64 = 0,
++};
++
+ /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
+ pub const Round = struct {
+     r: usize = 0,
+@@ -175,6 +191,9 @@ pub const Round = struct {
+     hl: u64, // fp32 [R, columns]
+     hg: u64, // fp32 [world, R, columns]
+     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
++    head_pkt_local: u64, // L4b-exact: [R, <=528 B] local argmax/top-K packets
++    head_pkt_gather: u64, // L4b-exact: [comm.world, R, <=528 B] gathered packets in NCCL rank order
++    head_out: HeadOut = .{},
+     taps: u64, // bf16 [R, taps * D]
+     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
+     wo_suh: []u64,
+@@ -309,6 +328,10 @@ pub const Round = struct {
+         rd.hl = try a.take(R * w.head.n * 4);
+         rd.hg = try a.take(e.world * R * hh * 4);
+         rd.logits = try a.take(R * e.world * hh * 4);
++        const max_pkt_bytes = ops_mod.Ops.localCandPktU32(64) * 4;
++        rd.head_pkt_local = try a.take(R * max_pkt_bytes);
++        rd.head_pkt_gather = try a.take(e.comm.world * R * max_pkt_bytes);
++        rd.head_out = .{};
+         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
+         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
+         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
+@@ -1137,9 +1160,54 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+         ahead = true;
+         li = end;
+     }
+-    if (graphs != null) {
+-        try Probe.check(probe, .logits, w.layers.len, rd.logits);
+-        if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
++    try finishHead(e, rd, probe);
++    if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
++}
++
++/// Materialize full [R, vocab] logits into `rd.logits` from intact local shard `rd.hl` (full path and lockstep fallback).
++pub fn materializeLogits(e: *const Engine, rd: *Round, probe: ?Probe) !void {
++    const w = e.w;
++    const R = rd.r;
++    const hn: usize = w.head.n;
++    const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
++    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
++    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
++    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
++    try rd.mark(e, .head);
++    try Probe.check(probe, .logits, w.layers.len, rd.logits);
++}
++
++/// Post-graph head completion: full logits (when masked, probed, top_k=0/large, or disabled), exact local argmax (K=1),
++/// or exact local top-K (K <= 64) reduced locally BEFORE 4-rank gather and merged deterministically with global IDs.
++fn finishHead(e: *const Engine, rd: *Round, probe: ?Probe) !void {
++    const ho = rd.head_out;
++    if (probe != null or ho.mode == .full) return materializeLogits(e, rd, probe);
++    const R = rd.r;
++    const hn: usize = e.w.head.n;
++    const world: usize = e.comm.world;
++    switch (ho.mode) {
++        .full => unreachable,
++        .greedy_local => {
++            try e.ops.localArgmaxRows(e.s, rd.hl, hn, hn, e.w.vocab_lo, R, rd.head_pkt_local);
++            const src = if (world > 1) blk: {
++                if (e.two) |tw| try tw.allGather4(e, rd.head_pkt_local, rd.head_pkt_gather, R, 16) else try e.gatherF32(rd.head_pkt_local, rd.head_pkt_gather, R * 4);
++                break :blk rd.head_pkt_gather;
++            } else rd.head_pkt_local;
++            try e.ops.mergeArgmaxRows(e.s, src, world, R, ho.amax);
++            try rd.mark(e, .head);
++        },
++        .topk_local => {
++            const count = ho.cand_count;
++            const pkt_u32 = ops_mod.Ops.localCandPktU32(count);
++            const pkt_bytes = pkt_u32 * 4;
++            try e.ops.localTopCandRows(e.s, rd.hl, hn, hn, e.w.vocab_lo, R, count, pkt_u32, rd.head_pkt_local);
++            const src = if (world > 1) blk: {
++                if (e.two) |tw| try tw.allGather4(e, rd.head_pkt_local, rd.head_pkt_gather, R, pkt_bytes) else try e.gatherF32(rd.head_pkt_local, rd.head_pkt_gather, R * pkt_u32);
++                break :blk rd.head_pkt_gather;
++            } else rd.head_pkt_local;
++            try e.ops.mergeTopCandRows(e.s, src, world, R, count, pkt_u32, ho.cand_vals, ho.cand_ids, ho.cand_flags);
++            try rd.mark(e, .head);
++        },
+     }
+ }
+ 
+@@ -1217,18 +1285,12 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+     try rd.mark(e, .post);
+     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
+     if (end < w.layers.len) return;
+-    // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
++    // the head projection on every row into local shard rd.hl (identical across full/greedy_local/topk_local;
++    // the gather/merge runs in finishHead post-graph so round.Graphs needs no mode-specific captures)
+     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
+     const hn: usize = w.head.n;
+     try prompt.groupedDecode(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn}, &.{.f32});
+     try Probe.check(probe, .head_cols, w.layers.len, rd.hl);
+-    const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
+-    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
+-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+-    try rd.mark(e, .head);
+-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+-    if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+ }
+ 
+ /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
+@@ -1294,6 +1356,49 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
+         if (eh.io != null) eh.t_hash += stamp(eh) - t0;
+         return;
+     }
++    if (eh.dec) |dec| {
++        // L4c: decode-only double-buffered pinned staging guarded by per-slot CUDA event + RAM LRU cache.
++        const m = R * k;
++        for (c.engram_layers.slice(), 0..) |li, j| {
++            const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
++            const b = dec.cur_buf[j];
++            dec.cur_buf[j] ^= 1;
++            dec.active_buf[j] = b;
++            const st = &dec.slots[j][b];
++            // Fence pinned buffer reuse against prior round's async HtoD copy before CPU/AIO touches it.
++            if (st.in_use) {
++                try st.dma_done.synchronize();
++                st.in_use = false;
++            }
++            const f0 = aheadRow(j) * k;
++            var mn: usize = 0;
++            for (0..R) |r| {
++                for (0..k) |q| {
++                    const idx = r * k + q;
++                    const id = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
++                    eh.flat[f0 + idx] = id;
++                    const dst_w = st.host_w.bytes[idx * dec.row_w ..][0..dec.row_w];
++                    const dst_s = st.host_s.bytes[idx * dec.row_s ..][0..dec.row_s];
++                    const hit = if (dec.caches[j]) |*ca| ca.getSplit(@intCast(id), dst_w, dst_s) else false;
++                    if (!hit) {
++                        dec.miss_ids[j][mn] = id;
++                        dec.miss_dst_w[j][mn] = dst_w.ptr;
++                        dec.miss_dst_s[j][mn] = dst_s.ptr;
++                        mn += 1;
++                    }
++                }
++            }
++            dec.miss_n[j] = mn;
++            if (eh.aio) |aio| {
++                ah.ids[j] = if (mn > 0) try aio.startUnpackedScatter(tbl, dec.miss_ids[j][0..mn], dec.miss_dst_w[j][0..mn], dec.miss_dst_s[j][0..mn]) else 0;
++            } else {
++                ah.ids[j] = 0;
++            }
++            _ = m;
++        }
++        if (eh.io != null) eh.t_hash += stamp(eh) - t0;
++        return;
++    }
+     for (c.engram_layers.slice(), 0..) |li, j| {
+         const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+         const f0 = aheadRow(j) * k;
+@@ -1321,6 +1426,46 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
+         }
+         return;
+     }
++    if (eh.dec) |dec| {
++        const tbl = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
++        const k = eh.hi - eh.lo;
++        const f0 = aheadRow(j) * k;
++        const m = ah.R * k;
++        const mn = dec.miss_n[j];
++        const st = &dec.slots[j][dec.active_buf[j]];
++        const t1 = stamp(eh);
++        if (mn > 0) {
++            if (ah.aio) {
++                try eh.aio.?.wait(ah.ids[j]);
++            } else {
++                const w0 = f0 * tbl.row_w;
++                const s0 = f0 * tbl.row_s;
++                try eh.pool.gather(tbl, dec.miss_ids[j][0..mn], eh.w[w0..][0 .. mn * tbl.row_w], eh.s[s0..][0 .. mn * tbl.row_s]);
++                for (0..mn) |q| {
++                    @memcpy(dec.miss_dst_w[j][q][0..dec.row_w], eh.w[w0 + q * dec.row_w ..][0..dec.row_w]);
++                    @memcpy(dec.miss_dst_s[j][q][0..dec.row_s], eh.s[s0 + q * dec.row_s ..][0..dec.row_s]);
++                }
++            }
++            if (dec.caches[j]) |*ca| {
++                for (0..mn) |q| ca.putSplit(@intCast(dec.miss_ids[j][q]), dec.miss_dst_w[j][q][0..dec.row_w], dec.miss_dst_s[j][q][0..dec.row_s]);
++            }
++        }
++        const t2 = stamp(eh);
++        // Async pinned HtoD of raw FP8 weights & scales -> record slot event -> GPU decode to BF16 (0-ULP vs CPU).
++        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_w[j], st.host_w.bytes.ptr, m * dec.row_w, e.s.handle), "cuMemcpyHtoDAsync");
++        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_s[j], st.host_s.bytes.ptr, m * dec.row_s, e.s.handle), "cuMemcpyHtoDAsync");
++        try st.dma_done.record(e.s);
++        st.in_use = true;
++        const t3 = stamp(eh);
++        try dec.gpu.decodeSplit(e.s, dec.dev_w[j], dec.dev_s[j], rd.e_in, m, dec.dim);
++        if (eh.io != null) {
++            eh.t_read += t2 - t1;
++            eh.t_upload += t3 - t2;
++            eh.t_decode += stamp(eh) - t3;
++            eh.calls += 1;
++        }
++        return;
++    }
+     const tbl = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+     const k = eh.hi - eh.lo;
+     const f0 = aheadRow(j) * k;
