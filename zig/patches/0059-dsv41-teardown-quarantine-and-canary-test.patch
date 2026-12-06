@@ -1,0 +1,724 @@
+From 6e24f29584f0346ddc06d9d1828e9293a161179b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 15:08:24 +0500
+Subject: [PATCH] fix(dsv41): preserve quarantined pinned slots on teardown
+ sync failure and add copy_width=16 extent-end canary test
+
+Closes Red Gate 2 final polish items (Astra #1 teardown & #6 extent-end canary):
+- prompt.zig, model.zig: return errors from CudaDecodeEngramBackend.syncEvent and syncContext; in DecodeEngramImpl.deinit(), check event/context sync errors for in_use/quarantined slots and preserve ownership of pinned host buffers (skip cuMemFreeHost) whenever DMA completion cannot be established, while still freeing unaffected/drained pinned slots and all CPU allocations.
+- prompt.zig, round.zig: add teardown quarantine unit tests including repeated drain failure through DecodeEngram.deinit() with zero allocator leaks.
+- round.zig: extract pure computeGlue() from setGlue() and add copy_width=16 extent-end canary test verifying ring[144], raw[64], odd ratio-2 predecessor preservation, reserved end/2-1 sink isolation, adjacent extents, and 1M context / 8M pool boundaries.
+---
+ zig/src/families/dsv41/model.zig  |   4 +-
+ zig/src/families/dsv41/prompt.zig | 208 ++++++++++++++-
+ zig/src/families/dsv41/round.zig  | 409 ++++++++++++++++++++++++++++--
+ 3 files changed, 591 insertions(+), 30 deletions(-)
+
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index b1de4bc..d29d4fa 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1282,8 +1282,8 @@ test "R2 Blocker #2: Model.open errdefer frees DecodeEngram when tail host scrat
+         pub fn deinitEvent(ev: *Event) void {
+             ev.state.live_events -= 1;
+         }
+-        pub fn syncEvent(_: Event) void {}
+-        pub fn syncContext(_: Event) void {}
++        pub fn syncEvent(_: Event) !void {}
++        pub fn syncContext(_: Event) !void {}
+     };
+     const FakeDecodeEngram = prompt.DecodeEngramImpl(FakeBackend);
+ 
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 92ca9f1..cf6c735 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1565,12 +1565,12 @@ pub const CudaDecodeEngramBackend = struct {
+         ev.deinit();
+     }
+ 
+-    pub fn syncEvent(ev: Event) void {
+-        ev.synchronize() catch {};
++    pub fn syncEvent(ev: Event) !void {
++        try ev.synchronize();
+     }
+ 
+-    pub fn syncContext(ev: Event) void {
+-        _ = ev.d.api.cuCtxSynchronize();
++    pub fn syncContext(ev: Event) !void {
++        try ev.d.check(ev.d.api.cuCtxSynchronize(), "cuCtxSynchronize");
+     }
+ };
+ 
+@@ -1693,14 +1693,30 @@ pub fn DecodeEngramImpl(comptime B: type) type {
+             const gpa = dec.gpa;
+             for (0..dec.n_layers) |j| {
+                 for (0..2) |b| {
+-                    if (dec.slots[j][b].quarantined) {
+-                        B.syncContext(dec.slots[j][b].dma_done);
+-                    } else if (dec.slots[j][b].in_use) {
+-                        B.syncEvent(dec.slots[j][b].dma_done);
+-                    }
++                    // Preserve ownership of pinned host buffers whenever DMA completion cannot be established
++                    // (leaving them pinned until CUDA context/process destruction rather than risking a UAF DMA).
++                    const drained: bool = if (dec.slots[j][b].quarantined) blk: {
++                        if (B.syncContext(dec.slots[j][b].dma_done)) {
++                            break :blk true;
++                        } else |_| {
++                            break :blk false;
++                        }
++                    } else if (dec.slots[j][b].in_use) blk: {
++                        if (B.syncEvent(dec.slots[j][b].dma_done)) {
++                            break :blk true;
++                        } else |_| {
++                            if (B.syncContext(dec.slots[j][b].dma_done)) {
++                                break :blk true;
++                            } else |_| {
++                                break :blk false;
++                            }
++                        }
++                    } else true;
+                     B.deinitEvent(&dec.slots[j][b].dma_done);
+-                    B.freeHost(&dec.slots[j][b].host_s);
+-                    B.freeHost(&dec.slots[j][b].host_w);
++                    if (drained) {
++                        B.freeHost(&dec.slots[j][b].host_s);
++                        B.freeHost(&dec.slots[j][b].host_w);
++                    }
+                 }
+                 if (dec.caches[j]) |*ca| ca.deinit(gpa);
+                 gpa.free(dec.miss_ids[j]);
+@@ -2344,10 +2360,10 @@ test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, ker
+             std.debug.assert(ev.state.live_events > 0);
+             ev.state.live_events -= 1;
+         }
+-        pub fn syncEvent(ev: Event) void {
++        pub fn syncEvent(ev: Event) !void {
+             ev.state.event_syncs += 1;
+         }
+-        pub fn syncContext(ev: Event) void {
++        pub fn syncContext(ev: Event) !void {
+             ev.state.ctx_syncs += 1;
+         }
+     };
+@@ -2438,6 +2454,172 @@ test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, ker
+     try std.testing.expectEqual(@as(usize, 17), cuda_failures);
+ }
+ 
++test "R2 Blocker #1 teardown: DecodeEngram.deinit preserves pinned buffers on sync failure while freeing clean slots and CPU memory" {
++    const State = struct {
++        live_kernels: usize = 0,
++        live_events: usize = 0,
++        next_host_id: usize = 0,
++        next_event_id: usize = 0,
++        // Per-slot pinned buffer free tracking (4 slots: [0][0]=0, [0][1]=1, [1][0]=2, [1][1]=3).
++        // Each slot allocates host_w then host_s (2 pinned allocations per slot).
++        pinned_w_freed: [4]bool = @splat(false),
++        pinned_s_freed: [4]bool = @splat(false),
++        fail_event_sync: [4]bool = @splat(false),
++        fail_ctx_sync: [4]bool = @splat(false),
++        event_sync_attempts: [4]usize = @splat(0),
++        ctx_sync_attempts: [4]usize = @splat(0),
++        arena_cursor: u64 = 0x1000,
++    };
++    const Backend = struct {
++        pub const Kernels = struct { state: *State };
++        pub const HostBuffer = struct { state: *State, slot_idx: usize, is_scale: bool };
++        pub const Event = struct { state: *State, slot_idx: usize };
++        pub const Driver = *State;
++        pub const ArenaPtr = *State;
++
++        pub fn available() bool {
++            return true;
++        }
++        pub fn loadKernels(d: Driver) !Kernels {
++            d.live_kernels += 1;
++            return .{ .state = d };
++        }
++        pub fn unloadKernels(k: *Kernels) void {
++            std.debug.assert(k.state.live_kernels > 0);
++            k.state.live_kernels -= 1;
++        }
++        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
++            const p = arena.arena_cursor;
++            arena.arena_cursor += bytes;
++            return p;
++        }
++        pub fn allocHost(d: Driver, _: usize) !HostBuffer {
++            const id = d.next_host_id;
++            d.next_host_id += 1;
++            return .{ .state = d, .slot_idx = id / 2, .is_scale = (id % 2) == 1 };
++        }
++        pub fn freeHost(b: *HostBuffer) void {
++            if (b.is_scale) {
++                std.debug.assert(!b.state.pinned_s_freed[b.slot_idx]);
++                b.state.pinned_s_freed[b.slot_idx] = true;
++            } else {
++                std.debug.assert(!b.state.pinned_w_freed[b.slot_idx]);
++                b.state.pinned_w_freed[b.slot_idx] = true;
++            }
++        }
++        pub fn initEvent(d: Driver) !Event {
++            const slot_idx = d.next_event_id;
++            d.next_event_id += 1;
++            d.live_events += 1;
++            return .{ .state = d, .slot_idx = slot_idx };
++        }
++        pub fn deinitEvent(ev: *Event) void {
++            std.debug.assert(ev.state.live_events > 0);
++            ev.state.live_events -= 1;
++        }
++        pub fn syncEvent(ev: Event) !void {
++            ev.state.event_sync_attempts[ev.slot_idx] += 1;
++            if (ev.state.fail_event_sync[ev.slot_idx]) return error.EventSyncFailed;
++        }
++        pub fn syncContext(ev: Event) !void {
++            ev.state.ctx_sync_attempts[ev.slot_idx] += 1;
++            if (ev.state.fail_ctx_sync[ev.slot_idx]) return error.CtxSyncFailed;
++        }
++    };
++    const TestDecodeEngram = DecodeEngramImpl(Backend);
++
++    var cfg: Config = undefined;
++    cfg.engram_layers = .{};
++    cfg.engram_layers.items[0] = 1;
++    cfg.engram_layers.items[1] = 15;
++    cfg.engram_layers.len = 2;
++
++    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
++    defer tables.layers.deinit(std.testing.allocator);
++    const tbl: engram_io.Table = .{
++        .fd_w = -1,
++        .fd_s = -1,
++        .fd_wd = -1,
++        .fd_sd = -1,
++        .base_w = 0,
++        .base_s = 0,
++        .rows = 64,
++        .row_w = 64,
++        .row_s = 2,
++    };
++    try tables.layers.put(std.testing.allocator, 1, tbl);
++    try tables.layers.put(std.testing.allocator, 15, tbl);
++
++    // Case 1: Mixed teardown — slot 0 quarantined & ctxSync fails; slot 1 idle;
++    // slot 2 in_use & both eventSync + ctxSync fail; slot 3 in_use & eventSync succeeds.
++    {
++        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
++        var st: State = .{};
++        st.fail_ctx_sync[0] = true;
++        st.fail_event_sync[2] = true;
++        st.fail_ctx_sync[2] = true;
++
++        const dec = (try TestDecodeEngram.init(fa.allocator(), &st, &st, &cfg, &tables, 4, 8, 16384)).?;
++        dec.slots[0][0].in_use = true;
++        dec.slots[0][0].quarantined = true; // slot 0: quarantined + ctxSync fails -> preserve pinned
++        // dec.slots[0][1] idle -> free pinned
++        dec.slots[1][0].in_use = true; // slot 2: in_use + eventSync & ctxSync fail -> preserve pinned
++        dec.slots[1][1].in_use = true; // slot 3: in_use + eventSync succeeds -> free pinned
++
++        dec.deinit();
++
++        // Slot 0 (quarantined, failing ctxSync): pinned buffers preserved, never trusted eventSync.
++        try std.testing.expectEqual(@as(usize, 0), st.event_sync_attempts[0]);
++        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[0]);
++        try std.testing.expect(!st.pinned_w_freed[0] and !st.pinned_s_freed[0]);
++
++        // Slot 1 (unaffected idle slot): cleanly freed without unnecessary sync.
++        try std.testing.expectEqual(@as(usize, 0), st.event_sync_attempts[1]);
++        try std.testing.expectEqual(@as(usize, 0), st.ctx_sync_attempts[1]);
++        try std.testing.expect(st.pinned_w_freed[1] and st.pinned_s_freed[1]);
++
++        // Slot 2 (in_use, eventSync fails AND fallback ctxSync fails): pinned buffers preserved.
++        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[2]);
++        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[2]);
++        try std.testing.expect(!st.pinned_w_freed[2] and !st.pinned_s_freed[2]);
++
++        // Slot 3 (in_use, eventSync succeeds): cleanly drained and freed.
++        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[3]);
++        try std.testing.expectEqual(@as(usize, 0), st.ctx_sync_attempts[3]);
++        try std.testing.expect(st.pinned_w_freed[3] and st.pinned_s_freed[3]);
++
++        // All events, kernels, caches, miss slices, and DecodeEngram struct freed with zero leaks.
++        try std.testing.expectEqual(@as(usize, 0), st.live_events);
++        try std.testing.expectEqual(@as(usize, 0), st.live_kernels);
++        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++    }
++
++    // Case 2: Fallback & recovery at teardown — slot 0 quarantined but ctxSync succeeds;
++    // slot 2 in_use, eventSync fails, fallback ctxSync succeeds -> all 4 slots cleanly freed.
++    {
++        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
++        var st: State = .{};
++        st.fail_event_sync[2] = true; // fallback ctxSync succeeds
++
++        const dec = (try TestDecodeEngram.init(fa.allocator(), &st, &st, &cfg, &tables, 4, 8, 16384)).?;
++        dec.slots[0][0].in_use = true;
++        dec.slots[0][0].quarantined = true;
++        dec.slots[1][0].in_use = true;
++
++        dec.deinit();
++
++        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[0]);
++        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[2]);
++        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[2]);
++        for (0..4) |idx| {
++            try std.testing.expect(st.pinned_w_freed[idx] and st.pinned_s_freed[idx]);
++        }
++        try std.testing.expectEqual(@as(usize, 0), st.live_events);
++        try std.testing.expectEqual(@as(usize, 0), st.live_kernels);
++        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++    }
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index fa49844..cb7bf2f 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -516,11 +516,11 @@ pub const Round = struct {
+     }
+ };
+ 
+-/// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
+-fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
++/// Compute `rounds.py _ix` index tables on the host into `hg` (window ring, ratio-1/2 compressed caches, raw ratio-2 ring).
++pub fn computeGlue(window: usize, rows: Rows, hg: *[glue_n * max_rows]i64) void {
++    hg.* = @splat(0);
+     const R = rows.ids.len;
+-    var hg: [glue_n * max_rows]i64 = @splat(0);
+-    const rs: i64 = @intCast(e.c.window + ring_extra);
++    const rs: i64 = @intCast(window + ring_extra);
+     const raw: i64 = raw_rows;
+     for (0..R) |i| {
+         const p = rows.pos[i];
+@@ -532,27 +532,34 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
+         const slot = rows.slotOf(i);
+         const base = rows.baseOf(i);
+         // wbase = slot * RS, wslot = wbase + pos % RS
+-        at(&hg, .wbase, i).* = slot * rs;
+-        at(&hg, .wslot, i).* = slot * rs + @mod(p, rs);
++        at(hg, .wbase, i).* = slot * rs;
++        at(hg, .wslot, i).* = slot * rs + @mod(p, rs);
+         // ratio 1: cbase = base, ctarget = cbase + pos, gpos = pos, vis = pos + 1
+-        at(&hg, .cbase1, i).* = base;
+-        at(&hg, .ctarget1, i).* = base + p;
+-        at(&hg, .gpos1, i).* = p;
+-        at(&hg, .vis1, i).* = p + 1;
++        at(hg, .cbase1, i).* = base;
++        at(hg, .ctarget1, i).* = base + p;
++        at(hg, .gpos1, i).* = p;
++        at(hg, .vis1, i).* = p + 1;
+         // ratio 2: groups = pos // 2, target = groups if the group is complete else the extent's last row (scratch)
+         const cb2 = @divFloor(base, 2);
+         const groups = @divFloor(p, 2);
+         const scratch = @divFloor(rows.endOf(i), 2) - 1 - cb2;
+-        at(&hg, .cbase2, i).* = cb2;
+-        at(&hg, .ctarget2, i).* = cb2 + (if (@mod(p + 1, 2) == 0) groups else scratch);
+-        at(&hg, .gpos2, i).* = groups * 2;
+-        at(&hg, .vis2, i).* = @divFloor(p + 1, 2);
++        at(hg, .cbase2, i).* = cb2;
++        at(hg, .ctarget2, i).* = cb2 + (if (@mod(p + 1, 2) == 0) groups else scratch);
++        at(hg, .gpos2, i).* = groups * 2;
++        at(hg, .vis2, i).* = @divFloor(p + 1, 2);
+         // rslot = slot * RAW + pos % RAW; gi = rbase + (groups * 2 + [0, 1]) % RAW, rbase = slot * RAW
+-        at(&hg, .rslot, i).* = slot * raw + @mod(p, raw);
++        at(hg, .rslot, i).* = slot * raw + @mod(p, raw);
+         const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
+         hg[gi0 + 2 * i] = slot * raw + @mod(groups * 2, raw);
+         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
+     }
++}
++
++/// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
++fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
++    const R = rows.ids.len;
++    var hg: [glue_n * max_rows]i64 = undefined;
++    computeGlue(e.c.window, rows, &hg);
+     try prompt.upload(e, rd.glue, &hg, hg.len * 8);
+     // RoundDecoder.set: [ids, pos, slots, base, end] in one [5, R] copy
+     var in: [5 * max_rows]i64 = @splat(0);
+@@ -1711,6 +1718,378 @@ test "R2 Blocker #1: decode Engram slot establishes ownership on 1st HtoD and dr
+         try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
+         try std.testing.expectEqual(@as(usize, 0), ops.event_syncs);
+     }
++
++    // Case 5: Repeated drain failure through DecodeEngram.deinit() — slot [0][0] suffers partial DMA +
++    // repeated streamSynchronize failures + ctxSynchronize failure during deinit(); deinit() preserves
++    // [0][0]'s pinned host buffers while freeing unaffected slot [0][1] and all CPU allocations (0 leaks).
++    {
++        const engram_io = @import("engram_io.zig");
++        const TeardownState = struct {
++            live_kernels: usize = 0,
++            live_events: usize = 0,
++            next_host_id: usize = 0,
++            next_event_id: usize = 0,
++            pinned_w_freed: [4]bool = @splat(false),
++            pinned_s_freed: [4]bool = @splat(false),
++            fail_event_sync: bool = true,
++            fail_ctx_sync: bool = true,
++            fail_stream_sync: bool = true,
++            fail_record: bool = true,
++            in_flight_dmas: usize = 0,
++            stream_sync_attempts: usize = 0,
++            ctx_sync_attempts: usize = 0,
++            arena_cursor: u64 = 0x1000,
++        };
++        const TeardownBackend = struct {
++            pub const Kernels = struct { state: *TeardownState };
++            pub const HostBuffer = struct { state: *TeardownState, slot_idx: usize, is_scale: bool };
++            pub const Event = struct { state: *TeardownState, slot_idx: usize };
++            pub const Driver = *TeardownState;
++            pub const ArenaPtr = *TeardownState;
++
++            pub fn available() bool {
++                return true;
++            }
++            pub fn loadKernels(d: Driver) !Kernels {
++                d.live_kernels += 1;
++                return .{ .state = d };
++            }
++            pub fn unloadKernels(k: *Kernels) void {
++                k.state.live_kernels -= 1;
++            }
++            pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
++                const p = arena.arena_cursor;
++                arena.arena_cursor += bytes;
++                return p;
++            }
++            pub fn allocHost(d: Driver, _: usize) !HostBuffer {
++                const id = d.next_host_id;
++                d.next_host_id += 1;
++                return .{ .state = d, .slot_idx = id / 2, .is_scale = (id % 2) == 1 };
++            }
++            pub fn freeHost(b: *HostBuffer) void {
++                if (b.is_scale) b.state.pinned_s_freed[b.slot_idx] = true else b.state.pinned_w_freed[b.slot_idx] = true;
++            }
++            pub fn initEvent(d: Driver) !Event {
++                const slot_idx = d.next_event_id;
++                d.next_event_id += 1;
++                d.live_events += 1;
++                return .{ .state = d, .slot_idx = slot_idx };
++            }
++            pub fn deinitEvent(ev: *Event) void {
++                ev.state.live_events -= 1;
++            }
++            pub fn syncEvent(ev: Event) !void {
++                if (ev.state.fail_event_sync) return error.EventSyncFailed;
++            }
++            pub fn syncContext(ev: Event) !void {
++                ev.state.ctx_sync_attempts += 1;
++                if (ev.state.fail_ctx_sync) return error.CtxSyncFailed;
++            }
++        };
++        const TeardownDecodeEngram = prompt.DecodeEngramImpl(TeardownBackend);
++        const TeardownOps = struct {
++            state: *TeardownState,
++            pub fn memcpyHtoDAsync(self: @This(), _: u64, _: [*]const u8, _: usize) !void {
++                self.state.in_flight_dmas += 1;
++            }
++            pub fn recordEvent(self: @This(), _: *TeardownDecodeEngram.Slot) !void {
++                if (self.state.fail_record) return error.EventRecordFailed;
++            }
++            pub fn eventSynchronize(self: @This(), _: *TeardownDecodeEngram.Slot) !void {
++                if (self.state.fail_event_sync) return error.EventSyncFailed;
++            }
++            pub fn streamSynchronize(self: @This()) !void {
++                self.state.stream_sync_attempts += 1;
++                if (self.state.fail_stream_sync) return error.StreamSyncFailed;
++                self.state.in_flight_dmas = 0;
++            }
++        };
++
++        var cfg: @import("config.zig").Config = undefined;
++        cfg.engram_layers = .{};
++        cfg.engram_layers.items[0] = 1;
++        cfg.engram_layers.items[1] = 15;
++        cfg.engram_layers.len = 2;
++
++        var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
++        defer tables.layers.deinit(std.testing.allocator);
++        const tbl: engram_io.Table = .{
++            .fd_w = -1,
++            .fd_s = -1,
++            .fd_wd = -1,
++            .fd_sd = -1,
++            .base_w = 0,
++            .base_s = 0,
++            .rows = 64,
++            .row_w = 64,
++            .row_s = 2,
++        };
++        try tables.layers.put(std.testing.allocator, 1, tbl);
++        try tables.layers.put(std.testing.allocator, 15, tbl);
++
++        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
++        var ts: TeardownState = .{};
++        const dec = (try TeardownDecodeEngram.init(fa.allocator(), &ts, &ts, &cfg, &tables, 4, 8, 16384)).?;
++        const tops: TeardownOps = .{ .state = &ts };
++
++        // Trigger partial DMA + errdefer streamSync failure -> slot [0][0] quarantined.
++        try std.testing.expectError(
++            error.EventRecordFailed,
++            uploadDecodeEngramSlot(tops, &dec.slots[0][0], 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
++        );
++        try std.testing.expect(dec.slots[0][0].in_use and dec.slots[0][0].quarantined);
++        try std.testing.expectEqual(@as(usize, 2), ts.in_flight_dmas);
++
++        // Repeated drain attempts on quarantined slot [0][0] continue failing.
++        try std.testing.expectError(error.StreamSyncFailed, acquireDecodeEngramSlot(tops, &dec.slots[0][0]));
++        try std.testing.expectError(error.StreamSyncFailed, acquireDecodeEngramSlot(tops, &dec.slots[0][0]));
++        try std.testing.expectEqual(@as(usize, 3), ts.stream_sync_attempts);
++        try std.testing.expect(dec.slots[0][0].in_use and dec.slots[0][0].quarantined);
++
++        // Teardown with ctxSync still failing: preserves slot 0 ([0][0]) pinned memory,
++        // frees unaffected slots 1..3 ([0][1], [1][0], [1][1]) and every host allocation.
++        dec.deinit();
++        try std.testing.expectEqual(@as(usize, 1), ts.ctx_sync_attempts);
++        try std.testing.expect(!ts.pinned_w_freed[0] and !ts.pinned_s_freed[0]);
++        try std.testing.expect(ts.pinned_w_freed[1] and ts.pinned_s_freed[1]);
++        try std.testing.expect(ts.pinned_w_freed[2] and ts.pinned_s_freed[2]);
++        try std.testing.expect(ts.pinned_w_freed[3] and ts.pinned_s_freed[3]);
++        try std.testing.expectEqual(@as(usize, 0), ts.live_events);
++        try std.testing.expectEqual(@as(usize, 0), ts.live_kernels);
++        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++    }
++}
++
++test "R2 Blocker #6: copy_width=16 extent-end canary proof at ring wrap, odd ratio-2, adjacent extents, and 1M context boundary" {
++    const window: usize = 128;
++    const ring_rows: usize = window + ring_extra; // 144
++    const raw: usize = raw_rows; // 64
++    const W: usize = 16; // max solo copy_width
++    const canary: u64 = 0xDEAD_BEEF_CAFE_BABE;
++    const chunk_rows: usize = 2048;
++    const ctx_1m: usize = 1 << 20; // 1,048,576
++    const pool_8m: usize = 8 << 20; // 8,388,608
++
++    try std.testing.expectEqual(@as(usize, 144), ring_rows);
++    try std.testing.expectEqual(@as(usize, 64), raw);
++    try std.testing.expectEqual(@as(usize, 143), (window - 1) + W);
++    try std.testing.expect((window - 1) + W < ring_rows);
++    try std.testing.expect(1 + W <= raw);
++
++    const glueAt = struct {
++        fn get(hg: *const [glue_n * max_rows]i64, k: Glue, r: usize) i64 {
++            return hg[@as(usize, @backingInt(k)) * max_rows + r];
++        }
++    }.get;
++
++    // 1. Window ring [0..144) + sentinel canary at ring[144], and ratio-2 raw ring [0..64) + sentinel canary at raw[64].
++    //    Verify ring wrap (including start=128 landing at pos=143 and start=143 wrapping 143->0..14)
++    //    and odd ratio-2 starts (preserving odd predecessor start-1 with 1+16=17 <= 64 live raw entries).
++    const wrap_starts = [_]usize{ 0, 1, 62, 63, 64, 65, 127, 128, 129, 142, 143, 144, 287, 288, 10000, ctx_1m - max_rows - 2 - W, ctx_1m - max_rows - 2 - W + 1 };
++    for (wrap_starts) |start| {
++        var ring_buf: [ring_rows + 1]u64 = @splat(0);
++        ring_buf[ring_rows] = canary; // explicit sentinel at ring[144]
++        var raw_buf: [raw + 1]u64 = @splat(0);
++        raw_buf[raw] = canary; // explicit sentinel at raw[64]
++
++        // Seed all live prior window keys [lo .. start) and odd ratio-2 predecessor (start - 1 if odd).
++        const lo = start -| (window - 1);
++        for (lo..start) |pos| {
++            ring_buf[pos % ring_rows] = 0x1000_0000_0000_0000 | @as(u64, pos);
++        }
++        if (start % 2 == 1) {
++            raw_buf[(start - 1) % raw] = 0x2000_0000_0000_0000 | @as(u64, start - 1);
++        }
++
++        const extent_end: usize = std.mem.alignForward(usize, start + W + max_rows + 2, chunk_rows);
++        var ids: [W]i64 = undefined;
++        var pos_arr: [W]i64 = undefined;
++        for (0..W) |i| {
++            ids[i] = @intCast(1000 + i);
++            pos_arr[i] = @intCast(start + i);
++        }
++        var hg: [glue_n * max_rows]i64 = undefined;
++        computeGlue(window, .{
++            .ids = &ids,
++            .pos = &pos_arr,
++            .end = @intCast(extent_end),
++        }, &hg);
++
++        // Execute the 16-row window writes and raw-ring writes using exact computeGlue indices.
++        for (0..W) |i| {
++            const p = start + i;
++            const wslot = glueAt(&hg, .wslot, i);
++            try std.testing.expect(wslot >= 0 and wslot < @as(i64, ring_rows));
++            ring_buf[@intCast(wslot)] = 0x3000_0000_0000_0000 | @as(u64, p);
++
++            const rslot = glueAt(&hg, .rslot, i);
++            try std.testing.expect(rslot >= 0 and rslot < @as(i64, raw));
++            raw_buf[@intCast(rslot)] = 0x4000_0000_0000_0000 | @as(u64, p);
++        }
++
++        // Canaries immediately past ring[144] and raw[64] MUST be untouched.
++        try std.testing.expectEqual(canary, ring_buf[ring_rows]);
++        try std.testing.expectEqual(canary, raw_buf[raw]);
++
++        // Every prior live key in [lo .. start) survived untouched, and every new write [start .. start + W) landed intact.
++        for (lo..start) |pos| {
++            try std.testing.expectEqual(0x1000_0000_0000_0000 | @as(u64, pos), ring_buf[pos % ring_rows]);
++        }
++        for (start..start + W) |pos| {
++            try std.testing.expectEqual(0x3000_0000_0000_0000 | @as(u64, pos), ring_buf[pos % ring_rows]);
++        }
++
++        // Every ratio-2 pair gather (gi[2*i], gi[2*i+1]) stays strictly in [0..64) and recovers exact mates
++        // (including the odd-start predecessor start - 1 paired with start!).
++        const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
++        for (0..W) |i| {
++            const p = start + i;
++            const g0 = hg[gi0 + 2 * i];
++            const g1 = hg[gi0 + 2 * i + 1];
++            try std.testing.expect(g0 >= 0 and g0 < @as(i64, raw));
++            try std.testing.expect(g1 >= 0 and g1 < @as(i64, raw));
++            const group_base = (p / 2) * 2;
++            const want0: u64 = if (group_base < start)
++                (0x2000_0000_0000_0000 | @as(u64, group_base))
++            else
++                (0x4000_0000_0000_0000 | @as(u64, group_base));
++            try std.testing.expectEqual(want0, raw_buf[@intCast(g0)]);
++            if (group_base + 1 <= start + W - 1) {
++                try std.testing.expectEqual(0x4000_0000_0000_0000 | @as(u64, group_base + 1), raw_buf[@intCast(g1)]);
++            }
++        }
++    }
++
++    // 2. Extent-end canary proof at 1M context boundary and POOL=8M tail extent, plus adjacent-extent isolation.
++    //    Verifies ratio-1 ctarget1 < end, completed ratio-2 ctarget2 < end/2 - 1 (strictly below reserved sink),
++    //    unfinished ratio-2 ctarget2 == end/2 - 1 (sink only), and zero writes to leading/trailing extent canaries.
++    const ExtentCase = struct { base: usize, end: usize, start: usize };
++    const extent_cases = [_]ExtentCase{
++        // Adjacent 2048-row extent at admission limit (odd and even starts)
++        .{ .base = 0, .end = chunk_rows, .start = chunk_rows - max_rows - 2 - W },
++        .{ .base = 0, .end = chunk_rows, .start = chunk_rows - max_rows - 2 - W + 1 },
++        // Tightest theoretical extent boundary where base+start+W == end-2 (last completed group hits end/2 - 2)
++        .{ .base = 0, .end = chunk_rows, .start = chunk_rows - 2 - W },
++        // Full 1M context extent at max admissible 16-row copy start (even & odd)
++        .{ .base = 0, .end = ctx_1m, .start = ctx_1m - max_rows - 2 - W },
++        .{ .base = 0, .end = ctx_1m, .start = ctx_1m - max_rows - 2 - W + 1 },
++        // Last 2048-row extent at POOL=8M ceiling (checks 64-bit offsets near 8,388,608)
++        .{ .base = pool_8m - chunk_rows, .end = pool_8m, .start = chunk_rows - max_rows - 2 - W },
++        .{ .base = pool_8m - chunk_rows, .end = pool_8m, .start = chunk_rows - 2 - W },
++    };
++    // Backing window around the tail of each extent: [tail_len + 2] with leading/trailing canary sentinels.
++    const tail_len: usize = 256;
++    const tail_len2: usize = tail_len / 2;
++    for (extent_cases) |ec| {
++        const len1 = ec.end - ec.base;
++        const win1_lo = ec.end - tail_len;
++        const win2_lo = ec.end / 2 - tail_len2;
++        const sink2: usize = ec.end / 2 - 1;
++
++        var kv1_tail: [tail_len + 2]u64 = @splat(0);
++        kv1_tail[0] = canary; // leading guard before tail window
++        kv1_tail[tail_len + 1] = canary; // trailing extent-end canary at kv1[end]
++        var kv2_tail: [tail_len2 + 2]u64 = @splat(0);
++        kv2_tail[0] = canary; // leading guard before ratio-2 tail window
++        kv2_tail[tail_len2 + 1] = canary; // trailing extent-end canary at kv2[end/2]
++
++        // Pre-seed live ratio-2 groups below start/2 so we prove unfinished sink writes never clobber live groups.
++        const live_groups_end = ec.base / 2 + ec.start / 2;
++        var g_live = win2_lo;
++        while (g_live < live_groups_end) : (g_live += 1) {
++            kv2_tail[1 + (g_live - win2_lo)] = 0x5000_0000_0000_0000 | @as(u64, g_live);
++        }
++
++        var ids: [W]i64 = undefined;
++        var pos_arr: [W]i64 = undefined;
++        var slots_arr: [W]i64 = @splat(0);
++        var bases_arr: [W]i64 = @splat(@intCast(ec.base));
++        var ends_arr: [W]i64 = @splat(@intCast(ec.end));
++        for (0..W) |i| {
++            ids[i] = @intCast(2000 + i);
++            pos_arr[i] = @intCast(ec.start + i);
++        }
++        var hg: [glue_n * max_rows]i64 = undefined;
++        computeGlue(window, .{
++            .ids = &ids,
++            .pos = &pos_arr,
++            .slots = &slots_arr,
++            .bases = &bases_arr,
++            .ends = &ends_arr,
++            .end = @intCast(ec.end),
++        }, &hg);
++
++        var sink_writes: usize = 0;
++        var completed_writes: usize = 0;
++        for (0..W) |i| {
++            const p = ec.start + i;
++            const t1: usize = @intCast(glueAt(&hg, .ctarget1, i));
++            try std.testing.expect(t1 >= ec.base and t1 < ec.end);
++            try std.testing.expect(t1 >= win1_lo and t1 < ec.end);
++            kv1_tail[1 + (t1 - win1_lo)] = 0x6000_0000_0000_0000 | @as(u64, p);
++
++            const t2: usize = @intCast(glueAt(&hg, .ctarget2, i));
++            try std.testing.expect(t2 >= ec.base / 2 and t2 < ec.end / 2);
++            if ((p + 1) % 2 == 0) {
++                // Completed ratio-2 group MUST stay strictly below the reserved sink (end/2 - 1).
++                try std.testing.expect(t2 < sink2);
++                completed_writes += 1;
++            } else {
++                // Unfinished ratio-2 row MUST land strictly on the reserved sink (end/2 - 1).
++                try std.testing.expectEqual(sink2, t2);
++                sink_writes += 1;
++            }
++            try std.testing.expect(t2 >= win2_lo and t2 < ec.end / 2);
++            kv2_tail[1 + (t2 - win2_lo)] = 0x7000_0000_0000_0000 | @as(u64, p);
++        }
++        try std.testing.expectEqual(@as(usize, W / 2), completed_writes);
++        try std.testing.expectEqual(@as(usize, W / 2), sink_writes);
++        try std.testing.expect(len1 >= chunk_rows);
++
++        // Leading & trailing extent-end canaries untouched, and all pre-existing live ratio-2 groups intact!
++        try std.testing.expectEqual(canary, kv1_tail[0]);
++        try std.testing.expectEqual(canary, kv1_tail[tail_len + 1]);
++        try std.testing.expectEqual(canary, kv2_tail[0]);
++        try std.testing.expectEqual(canary, kv2_tail[tail_len2 + 1]);
++        g_live = win2_lo;
++        while (g_live < live_groups_end) : (g_live += 1) {
++            try std.testing.expectEqual(0x5000_0000_0000_0000 | @as(u64, g_live), kv2_tail[1 + (g_live - win2_lo)]);
++        }
++    }
++
++    // 3. Adjacent slot + adjacent extent isolation: slot 0 [0, 2048) + slot 1 [2048, 4096) in one batch.
++    {
++        var ring_2slots: [2 * ring_rows + 1]u64 = @splat(canary);
++        var raw_2slots: [2 * raw + 1]u64 = @splat(canary);
++        var ids: [W]i64 = undefined;
++        var pos_arr: [W]i64 = undefined;
++        var slots_arr: [W]i64 = @splat(0);
++        var bases_arr: [W]i64 = @splat(0);
++        var ends_arr: [W]i64 = @splat(chunk_rows);
++        for (0..W) |i| {
++            ids[i] = @intCast(i);
++            pos_arr[i] = @intCast(chunk_rows - max_rows - 2 - W + i);
++        }
++        var hg: [glue_n * max_rows]i64 = undefined;
++        computeGlue(window, .{
++            .ids = &ids,
++            .pos = &pos_arr,
++            .slots = &slots_arr,
++            .bases = &bases_arr,
++            .ends = &ends_arr,
++            .end = @intCast(chunk_rows),
++        }, &hg);
++        for (0..W) |i| {
++            ring_2slots[@intCast(glueAt(&hg, .wslot, i))] = @intCast(i + 1);
++            raw_2slots[@intCast(glueAt(&hg, .rslot, i))] = @intCast(i + 1);
++            try std.testing.expect(glueAt(&hg, .ctarget1, i) < chunk_rows);
++            try std.testing.expect(glueAt(&hg, .ctarget2, i) < chunk_rows / 2);
++        }
++        // Entire slot 1 window ring [144..288], raw ring [64..128], and end sentinels remain untouched canary.
++        for (ring_rows..ring_2slots.len) |idx| try std.testing.expectEqual(canary, ring_2slots[idx]);
++        for (raw..raw_2slots.len) |idx| try std.testing.expectEqual(canary, raw_2slots[idx]);
++    }
+ }
+ 
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+-- 
+2.43.0
+

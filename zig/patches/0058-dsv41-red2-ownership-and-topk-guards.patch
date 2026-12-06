@@ -1,0 +1,1247 @@
+From 97c834a34ce6cf1bf83e7b6159886d9b995c96b7 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 14:16:07 +0500
+Subject: [PATCH] fix(dsv41): Red Gate 2 ownership, errdefer, and top-K
+ eligibility guards
+
+Addresses Red Gate 2 confirmed code blockers (#1, #2, #7):
+- Blocker #1 (round.zig, prompt.zig): establish pinned DecodeEngram slot ownership (in_use=true) immediately after the first async HtoD DMA succeeds; errdefer synchronizes the CUDA stream to drain in-flight DMA(s) before clearing in_use (or quarantines the slot if stream sync itself fails) when the second HtoD or event.record fails.
+- Blocker #2 (engram_aio.zig, model.zig, prompt.zig): attach per-slice errdefers immediately after each batch allocation in submitUnpackedScatterLocked, and register function-scope errdefers in Model.open() so DecodeEngram (pinned buffers, CUDA events, kernels, LRU caches, miss slices) and Engram host handles unwind cleanly if later open allocations fail.
+- Blocker #7 (draft.zig, lanes.zig): align PassSampling.forStream and .pass v2 follower validation with target sampling.zig (top_k + sampling.margin <= gumbel_k_max, i.e. top_k <= 56 coupled; K=57..64 uncoupled greedy fallback).
+- Adds unit tests for partial HtoD/event failure + quarantine recovery, exhaustive FailingAllocator OOM unwinds (engram_aio stack & heap cbs, DecodeEngram.init, Model.open tail scratch), and K=56/57/64 eligibility + wire validation.
+---
+ zig/src/families/dsv41/draft.zig      |  60 +++-
+ zig/src/families/dsv41/engram_aio.zig | 134 +++++++-
+ zig/src/families/dsv41/lanes.zig      |  29 +-
+ zig/src/families/dsv41/model.zig      | 148 ++++++++-
+ zig/src/families/dsv41/prompt.zig     | 446 +++++++++++++++++++-------
+ zig/src/families/dsv41/round.zig      | 226 ++++++++++++-
+ 6 files changed, 907 insertions(+), 136 deletions(-)
+
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 74112b0..3c3c86b 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -33,6 +33,8 @@ const Chunk = prompt.Chunk;
+ /// L2: fixed even shard-local top-K width for Keyed Gumbel-Coupled DSpark drafting (K_max * 8 B = 512 B = 32 float4s/stream,
+ /// 16-byte aligned for all4 RDMA and fixed-shape inside PassGraphs).
+ pub const gumbel_k_max: usize = 64;
++/// Maximum coupled `top_k` aligned with target `sampling.zig` (`top_k + sampling.margin <= max_candidates`, i.e. 56 + 8 = 64).
++pub const gumbel_top_k_max: usize = @min(gumbel_k_max, sampling.max_candidates) - sampling.margin;
+ 
+ /// TF_DS_GUMBEL_DRAFT (default 1; 0 cleanly reverts to stock greedy DSpark for instant A/B).
+ pub var gumbel_draft: bool = true;
+@@ -50,7 +52,7 @@ pub const PassSampling = extern struct {
+     top_p: f64 = 1.0,
+     min_p: f64 = 0.0,
+     q0: u64 = 0, // position of pending token; Markov step j (0..steps-1) predicts pos = q0 + 1 + j
+-    top_k: u32 = 0, // requested top_k in [1, gumbel_k_max] when eligible
++    top_k: u32 = 0, // requested top_k in [1, gumbel_top_k_max] (top_k + sampling.margin <= gumbel_k_max) when eligible
+     flags: u32 = 0, // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
+ 
+     pub const flag_sampled: u32 = 1;
+@@ -69,7 +71,8 @@ pub const PassSampling = extern struct {
+         seed: u64,
+         has_grammar: bool,
+     ) PassSampling {
+-        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and top_k <= gumbel_k_max;
++        const cand_count: u64 = @as(u64, top_k) + sampling.margin;
++        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and cand_count <= gumbel_k_max and cand_count <= sampling.max_candidates;
+         if (!eligible) return .{ .q0 = q0 };
+         return .{
+             .seed = seed,
+@@ -95,6 +98,9 @@ comptime {
+     std.debug.assert(@sizeOf(PassSampling) == 48);
+     std.debug.assert(@sizeOf(MarkovCand) == 8);
+     std.debug.assert(gumbel_k_max % 2 == 0 and gumbel_k_max <= 64);
++    std.debug.assert(gumbel_top_k_max == 56);
++    std.debug.assert(gumbel_top_k_max + sampling.margin <= gumbel_k_max);
++    std.debug.assert(gumbel_top_k_max + sampling.margin <= sampling.max_candidates);
+ }
+ 
+ /// MultiDecoder's stream slots in the served lane (--parallel 4): the pool's streams.
+@@ -1414,6 +1420,56 @@ test "L2 2D 0,1,3,2 vocab-quarter shard top-K and keyed Gumbel pick match full-v
+     }
+ }
+ 
++test "R2 Blocker #7: PassSampling.forStream enforces target top_k + 8 <= 64 eligibility (K=56 coupled, K=57 and K=64 uncoupled greedy)" {
++    const ps_56 = PassSampling.forStream(true, 100, 0.7, 56, 0.95, 0.0, 42, false);
++    try std.testing.expect(ps_56.isSampled());
++    try std.testing.expectEqual(@as(u32, 56), ps_56.top_k);
++    try std.testing.expectEqual(@as(u64, 100), ps_56.q0);
++
++    const ps_57 = PassSampling.forStream(true, 100, 0.7, 57, 0.95, 0.0, 42, false);
++    try std.testing.expect(!ps_57.isSampled());
++    try std.testing.expectEqual(@as(u32, 0), ps_57.top_k);
++    try std.testing.expectEqual(@as(u32, 0), ps_57.flags);
++    try std.testing.expectEqual(@as(u64, 100), ps_57.q0);
++
++    const ps_64 = PassSampling.forStream(true, 100, 0.7, 64, 0.95, 0.0, 42, false);
++    try std.testing.expect(!ps_64.isSampled());
++    try std.testing.expectEqual(@as(u32, 0), ps_64.top_k);
++    try std.testing.expectEqual(@as(u32, 0), ps_64.flags);
++    try std.testing.expectEqual(@as(u64, 100), ps_64.q0);
++
++    // Overflow guard on extreme u32 top_k.
++    const ps_max = PassSampling.forStream(true, 100, 0.7, std.math.maxInt(u32), 0.95, 0.0, 42, false);
++    try std.testing.expect(!ps_max.isSampled());
++
++    // Verify end-to-end draft pick behavior matches target sampling at K=56 and falls back to uncoupled greedy argmax at K=57 and K=64.
++    var scores: [128]f32 = undefined;
++    for (&scores, 0..) |*x, i| x.* = -5.0 + @as(f32, @floatFromInt(i % 19)) * 0.1;
++    scores[91] = 10.0; // unique greedy peak
++    scores[12] = 9.95; // close runner-up that Gumbel noise can lift at K=56
++
++    var shards_56: [1][gumbel_k_max]MarkovCand = undefined;
++    hostShardTopK(&scores, 0, ps_56, &shards_56[0]);
++    const got_56 = try hostPickKeyed(&shards_56, ps_56, 0);
++    const want_56: u32 = @intCast(try sampling.sampleRow(&scores, ps_56.q0 + 1, .{
++        .seed = ps_56.seed,
++        .temperature = ps_56.temperature,
++        .top_k = ps_56.top_k,
++        .top_p = ps_56.top_p,
++        .min_p = ps_56.min_p,
++    }));
++    try std.testing.expectEqual(want_56, got_56);
++
++    for ([_]PassSampling{ ps_57, ps_64 }) |ps_uncoupled| {
++        var shards: [1][gumbel_k_max]MarkovCand = undefined;
++        hostShardTopK(&scores, 0, ps_uncoupled, &shards[0]);
++        for (0..5) |step| {
++            const got = try hostPickKeyed(&shards, ps_uncoupled, step);
++            try std.testing.expectEqual(@as(u32, 91), got);
++        }
++    }
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+diff --git a/zig/src/families/dsv41/engram_aio.zig b/zig/src/families/dsv41/engram_aio.zig
+index 481e2f0..70d8480 100644
+--- a/zig/src/families/dsv41/engram_aio.zig
++++ b/zig/src/families/dsv41/engram_aio.zig
+@@ -325,16 +325,20 @@ pub const Aio = struct {
+             a.reap();
+         }
+         const id = a.next_id;
+-        a.next_id += 1;
+-        var b: Batch = .{
++        const dst = try a.gpa.alloc(?[*]u8, reads);
++        errdefer a.gpa.free(dst);
++        const skew = try a.gpa.alloc(usize, reads);
++        errdefer a.gpa.free(skew);
++        const bytes = try a.gpa.alloc(usize, reads);
++        errdefer a.gpa.free(bytes);
++        const b: Batch = .{
+             .first = a.head,
+             .n = reads,
+             .left = reads,
+-            .dst = try a.gpa.alloc(?[*]u8, reads),
+-            .skew = try a.gpa.alloc(usize, reads),
+-            .bytes = try a.gpa.alloc(usize, reads),
++            .dst = dst,
++            .skew = skew,
++            .bytes = bytes,
+         };
+-        errdefer a.freeBatch(b);
+         var cbs_stack: [2048]Iocb = undefined;
+         var ptrs_stack: [2048]*Iocb = undefined;
+         const heap_cbs = reads > cbs_stack.len;
+@@ -365,6 +369,7 @@ pub const Aio = struct {
+         try a.batches.put(a.gpa, id, b);
+         errdefer _ = a.batches.remove(id);
+         try a.live.append(a.gpa, .{ id, b.first });
++        a.next_id += 1;
+         a.head += reads;
+         var sent: usize = 0;
+         while (sent < reads) {
+@@ -495,3 +500,120 @@ test "AIO rows equal the pool's, across a ring that wraps" {
+         try std.testing.expectEqualSlices(u8, want_ss[i * 3 ..][0..3], ss[slot_i * 3 ..][0..3]);
+     }
+ }
++
++test "R2 Blocker #2: startUnpackedScatter leaks 0 bytes at every FailingAllocator index (stack and heap cbs paths)" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const base = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    const rows = 32;
++    var json_buf: [256]u8 = undefined;
++    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},64],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},2],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 64, rows, rows * 64, rows * 66 });
++    var file: std.ArrayList(u8) = .empty;
++    defer file.deinit(base);
++    var len: [8]u8 = undefined;
++    std.mem.writeInt(u64, &len, json.len, .little);
++    try file.appendSlice(base, &len);
++    try file.appendSlice(base, json);
++    for (0..rows * 66) |i| try file.append(base, @intCast((i * 13 + 5) % 251));
++    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
++    const dir = try std.fs.path.join(base, &.{ ".zig-cache", "tmp", &tmp.sub_path });
++    defer base.free(dir);
++    var t = try engram_io.Tables.open(base, io, dir);
++    defer t.close();
++    const tab = t.layers.get(1).?;
++
++    // Probe AIO availability once before running failure loops.
++    if (Aio.init(base, io, 16)) |probe| {
++        probe.deinit();
++    } else |e| switch (e) {
++        error.AioUnavailable => return error.SkipZigTest,
++        else => return e,
++    }
++
++    // 1. Stack cbs path (reads = 8 <= 2048): fail at every index across Aio.init + dst + skew + bytes + batches.put + live.append.
++    {
++        const sc_ids = [_]i64{ 0, 7, 15, 31 };
++        var sw: [4 * 64]u8 = @splat(0);
++        var ss: [4 * 2]u8 = @splat(0);
++        const dst_w = [_][*]u8{ sw[0..].ptr, sw[64..].ptr, sw[128..].ptr, sw[192..].ptr };
++        const dst_s = [_][*]u8{ ss[0..].ptr, ss[2..].ptr, ss[4..].ptr, ss[6..].ptr };
++        var oom_count: usize = 0;
++        var succeeded = false;
++        var fail_idx: usize = 0;
++        while (fail_idx < 32) : (fail_idx += 1) {
++            var fa = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
++            const aio = Aio.init(fa.allocator(), io, 16) catch |err| {
++                try std.testing.expectEqual(error.OutOfMemory, err);
++                oom_count += 1;
++                try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++                continue;
++            };
++            defer {
++                aio.deinit();
++                std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes) catch unreachable;
++            }
++            const sid = aio.startUnpackedScatter(tab, &sc_ids, &dst_w, &dst_s) catch |err| {
++                try std.testing.expectEqual(error.OutOfMemory, err);
++                oom_count += 1;
++                continue;
++            };
++            try aio.wait(sid);
++            succeeded = true;
++            break;
++        }
++        try std.testing.expect(succeeded);
++        // Must cover Aio struct (0), ring (1), dst (2), skew (3), bytes (4), batches.put (5), live.append (6).
++        try std.testing.expect(oom_count >= 7);
++    }
++
++    // 2. Heap cbs/ptrs path (reads = 2050 > 2048): additionally exercises cbs & ptrs heap alloc failure unwinds.
++    {
++        const n_ids = 1025;
++        const sc_ids = try base.alloc(i64, n_ids);
++        defer base.free(sc_ids);
++        const sw = try base.alloc(u8, n_ids * 64);
++        defer base.free(sw);
++        const ss = try base.alloc(u8, n_ids * 2);
++        defer base.free(ss);
++        const dst_w = try base.alloc([*]u8, n_ids);
++        defer base.free(dst_w);
++        const dst_s = try base.alloc([*]u8, n_ids);
++        defer base.free(dst_s);
++        for (0..n_ids) |i| {
++            sc_ids[i] = @intCast(i % rows);
++            dst_w[i] = sw[i * 64 ..].ptr;
++            dst_s[i] = ss[i * 2 ..].ptr;
++        }
++        var oom_count: usize = 0;
++        var succeeded = false;
++        var fail_idx: usize = 0;
++        while (fail_idx < 32) : (fail_idx += 1) {
++            var fa = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
++            const aio = Aio.init(fa.allocator(), io, 2050) catch |err| {
++                if (err == error.AioUnavailable) break;
++                try std.testing.expectEqual(error.OutOfMemory, err);
++                oom_count += 1;
++                try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++                continue;
++            };
++            defer {
++                aio.deinit();
++                std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes) catch unreachable;
++            }
++            const sid = aio.startUnpackedScatter(tab, sc_ids, dst_w, dst_s) catch |err| {
++                try std.testing.expectEqual(error.OutOfMemory, err);
++                oom_count += 1;
++                continue;
++            };
++            try aio.wait(sid);
++            succeeded = true;
++            break;
++        }
++        if (succeeded) {
++            // Includes Aio (0), ring (1), dst (2), skew (3), bytes (4), cbs (5), ptrs (6), batches.put (7), live.append (8).
++            try std.testing.expect(oom_count >= 9);
++        }
++    }
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 6a89f1f..18f1c29 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -106,7 +106,7 @@ pub fn readPassPayload(
+         const flags = try r.int(u32);
+         if (q0[i] < 0) return error.BadFrame;
+         if ((flags & draft.PassSampling.flag_sampled) != 0 and
+-            (top_k == 0 or top_k > draft.gumbel_k_max or !(temp > 0.0)))
++            (top_k == 0 or top_k > draft.gumbel_top_k_max or !(temp > 0.0)))
+         {
+             return error.BadFrame;
+         }
+@@ -1849,6 +1849,33 @@ test "versioned .pass frame round-trips mixed sampling params and rejects bad ve
+     w.buf.items[9] = 1;
+     var bad_ver: Reader = .{ .b = w.buf.items, .at = 9 };
+     try std.testing.expectError(error.PassFrameVersionMismatch, readPassPayload(&bad_ver, &rt, &rq, &rs, &rsm));
++
++    // R2 Blocker #7: passSamplingFor aligns strictly with target top_k + 8 <= 64 (K=56 coupled; K=57 & K=64 uncoupled greedy)
++    const ps56 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 56, .top_p = 0.95 }, false);
++    const ps57 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 57, .top_p = 0.95 }, false);
++    const ps64 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 64, .top_p = 0.95 }, false);
++    try std.testing.expect(ps56.isSampled() and ps56.top_k == 56);
++    try std.testing.expect(!ps57.isSampled() and ps57.top_k == 0);
++    try std.testing.expect(!ps64.isSampled() and ps64.top_k == 0);
++
++    // Wire validation accepts K=56 and rejects tampered sampled frames with K=57 or K=64
++    var w56: Wire = .{};
++    defer w56.deinit(gpa);
++    try writePassPayload(&w56, gpa, &.{1}, &.{300}, &.{0}, 3, &.{ps56});
++    var r56: Reader = .{ .b = w56.buf.items };
++    const pf56 = try readPassPayload(&r56, &rt, &rq, &rs, &rsm);
++    try std.testing.expectEqual(@as(usize, 1), pf56.n);
++    try std.testing.expect(rsm[0].isSampled() and rsm[0].top_k == 56);
++
++    for ([_]u32{ 57, 64 }) |bad_k| {
++        var bad_ps = ps56;
++        bad_ps.top_k = bad_k;
++        var wb: Wire = .{};
++        defer wb.deinit(gpa);
++        try writePassPayload(&wb, gpa, &.{1}, &.{300}, &.{0}, 3, &.{bad_ps});
++        var rb: Reader = .{ .b = wb.buf.items };
++        try std.testing.expectError(error.BadFrame, readPassPayload(&rb, &rt, &rq, &rs, &rsm));
++    }
+ }
+ 
+ test "L2 fake-backend proof: identical draft/target logits at T=0.7 achieve 100.0% draft acceptance" {
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6bba858..b1de4bc 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -452,7 +452,15 @@ pub const Model = struct {
+         try m.stream.synchronize();
+         try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize"); // the setup's legacy-stream copies too
+ 
+-        // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
++        // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers.
++        // Function-scope errdefers (reverse of Model.close() order) ensure DecodeEngram and Engram host
++        // resources are always released if any subsequent open step (vision bias or host scratch/logits) fails.
++        errdefer if (m.tables) |*t| t.close();
++        errdefer if (m.epool) |p| p.deinit(gpa);
++        errdefer if (m.paio) |x| x.deinit();
++        errdefer if (m.aio) |x| x.deinit();
++        errdefer if (m.erows) |r| r.close();
++        errdefer if (m.edec) |dec| dec.deinit();
+         if (o.engram_dir) |edir| {
+             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
+             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
+@@ -517,6 +525,7 @@ pub const Model = struct {
+                     const mem_mib: usize = if (std.c.getenv("TF_DS_ENGRAM_MEM_MIB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024 else 1024;
+                     const eh = &m.eh.?;
+                     const k = eh.hi - eh.lo;
++                    // Owned by the function-scope `errdefer if (m.edec) |dec| dec.deinit()` registered above.
+                     m.edec = try prompt.DecodeEngram.init(gpa, d, &m.arena, c, &m.tables.?, k, round.max_rows, mem_mib << 20);
+                     eh.dec = m.edec;
+                     if (o.rank == 0 and m.edec != null) {
+@@ -540,14 +549,19 @@ pub const Model = struct {
+             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
+         }
+ 
++        const vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
++        try allocOpenTailScratch(a, m, vocab);
++        return m;
++    }
++
++    fn allocOpenTailScratch(a: std.mem.Allocator, m: *Model, vocab: usize) !void {
+         m.host_pos = try a.alloc(i64, m.super_rows);
+         m.ids64 = try a.alloc(i64, m.super_rows);
+         m.ch.vis_host = try a.alloc(i64, m.super_rows);
+         m.ch.g_host = try a.alloc(i64, m.super_rows);
+         m.ch.p_host = try a.alloc(i64, m.super_rows);
+-        m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
++        m.vocab = vocab;
+         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+-        return m;
+     }
+ 
+     pub fn close(m: *Model) void {
+@@ -1224,3 +1238,131 @@ test "L1a Guardrail 1: TF_DS_PF_SUPER parser accepts 1, 2, or 4" {
+     try std.testing.expectError(error.BadPfSuper, parseSuperMult("abc"));
+     try std.testing.expectError(error.BadPfSuper, parseSuperMult(""));
+ }
++
++test "R2 Blocker #2: Model.open errdefer frees DecodeEngram when tail host scratch or logits allocations fail" {
++    const FakeState = struct {
++        live_kernels: usize = 0,
++        live_hosts: usize = 0,
++        live_events: usize = 0,
++        arena_cursor: u64 = 0x1000,
++    };
++    const FakeBackend = struct {
++        pub const Kernels = struct { state: *FakeState };
++        pub const HostBuffer = struct { state: *FakeState };
++        pub const Event = struct { state: *FakeState };
++        pub const Driver = *FakeState;
++        pub const ArenaPtr = *FakeState;
++
++        pub fn available() bool {
++            return true;
++        }
++        pub fn loadKernels(d: Driver) !Kernels {
++            d.live_kernels += 1;
++            return .{ .state = d };
++        }
++        pub fn unloadKernels(k: *Kernels) void {
++            k.state.live_kernels -= 1;
++        }
++        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
++            const p = arena.arena_cursor;
++            arena.arena_cursor += bytes;
++            return p;
++        }
++        pub fn allocHost(d: Driver, _: usize) !HostBuffer {
++            d.live_hosts += 1;
++            return .{ .state = d };
++        }
++        pub fn freeHost(b: *HostBuffer) void {
++            b.state.live_hosts -= 1;
++        }
++        pub fn initEvent(d: Driver) !Event {
++            d.live_events += 1;
++            return .{ .state = d };
++        }
++        pub fn deinitEvent(ev: *Event) void {
++            ev.state.live_events -= 1;
++        }
++        pub fn syncEvent(_: Event) void {}
++        pub fn syncContext(_: Event) void {}
++    };
++    const FakeDecodeEngram = prompt.DecodeEngramImpl(FakeBackend);
++
++    var cfg: Config = undefined;
++    cfg.engram_layers = .{};
++    cfg.engram_layers.items[0] = 1;
++    cfg.engram_layers.items[1] = 15;
++    cfg.engram_layers.len = 2;
++
++    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
++    defer tables.layers.deinit(std.testing.allocator);
++    const tbl: engram_io.Table = .{
++        .fd_w = -1,
++        .fd_s = -1,
++        .fd_wd = -1,
++        .fd_sd = -1,
++        .base_w = 0,
++        .base_s = 0,
++        .rows = 64,
++        .row_w = 64,
++        .row_s = 2,
++    };
++    try tables.layers.put(std.testing.allocator, 1, tbl);
++    try tables.layers.put(std.testing.allocator, 15, tbl);
++
++    const Harness = struct {
++        fn openTail(
++            edec_gpa: std.mem.Allocator,
++            tail_fail_index: usize,
++            state: *FakeState,
++            c: *const Config,
++            t: *const engram_io.Tables,
++            super_rows: usize,
++            vocab: usize,
++        ) !struct { dec: *FakeDecodeEngram, host: std.heap.ArenaAllocator, m: Model } {
++            var host = std.heap.ArenaAllocator.init(std.testing.allocator);
++            errdefer host.deinit();
++            var m: Model = undefined;
++            m.super_rows = super_rows;
++            var edec: ?*FakeDecodeEngram = null;
++            errdefer if (edec) |dec| dec.deinit();
++            // Nested block mirrors `if (o.engram_dir) { ... if (dec_gpu_on) { ... } }` in Model.open().
++            if (true) {
++                edec = try FakeDecodeEngram.init(edec_gpa, state, state, c, t, 4, 8, 16384);
++            }
++            var tail_fa = std.testing.FailingAllocator.init(host.allocator(), .{ .fail_index = tail_fail_index });
++            try Model.allocOpenTailScratch(tail_fa.allocator(), &m, vocab);
++            return .{ .dec = edec.?, .host = host, .m = m };
++        }
++    };
++
++    // Fail at every single tail allocation (host_pos, ids64, vis_host, g_host, p_host, logits) after DecodeEngram succeeds!
++    var tail_failures: usize = 0;
++    var fail_idx: usize = 0;
++    while (fail_idx < 16) : (fail_idx += 1) {
++        var edec_fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
++        var state: FakeState = .{};
++        if (Harness.openTail(edec_fa.allocator(), fail_idx, &state, &cfg, &tables, 2048, 4096)) |ok| {
++            var owned = ok;
++            try std.testing.expectEqual(@as(usize, 1), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 8), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 4), state.live_events);
++            owned.dec.deinit();
++            owned.host.deinit();
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(edec_fa.allocated_bytes, edec_fa.freed_bytes);
++            break;
++        } else |err| {
++            try std.testing.expectEqual(error.OutOfMemory, err);
++            tail_failures += 1;
++            // Function-scope errdefer MUST have freed DecodeEngram (pinned buffers, events, kernels, LRU caches, miss slices).
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(edec_fa.allocated_bytes, edec_fa.freed_bytes);
++        }
++    }
++    // Exactly 6 post-DecodeEngram allocations: host_pos, ids64, vis_host, g_host, p_host, logits.
++    try std.testing.expectEqual(@as(usize, 6), tail_failures);
++}
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 26ca704..92ca9f1 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1524,135 +1524,196 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
+     }
+ }
+ 
++/// Backend hooks for `DecodeEngramImpl` so production runs directly on CUDA with zero overhead
++/// while host unit tests can verify allocation-failure and resource-cleanup invariants without a GPU.
++pub const CudaDecodeEngramBackend = struct {
++    pub const Kernels = engram_gpu.Kernels;
++    pub const HostBuffer = cuda.HostBuffer;
++    pub const Event = cuda.Event;
++    pub const Driver = *const cuda.Driver;
++    pub const ArenaPtr = *Arena;
++
++    pub fn available() bool {
++        return cuda.kernels.available;
++    }
++
++    pub fn loadKernels(d: Driver) !Kernels {
++        return engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram);
++    }
++
++    pub fn unloadKernels(k: *Kernels) void {
++        k.unload();
++    }
++
++    pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
++        return arena.take(bytes);
++    }
++
++    pub fn allocHost(d: Driver, bytes: usize) !HostBuffer {
++        return cuda.HostBuffer.alloc(d, bytes);
++    }
++
++    pub fn freeHost(b: *HostBuffer) void {
++        b.free();
++    }
++
++    pub fn initEvent(d: Driver) !Event {
++        return cuda.Event.init(d, false);
++    }
++
++    pub fn deinitEvent(ev: *Event) void {
++        ev.deinit();
++    }
++
++    pub fn syncEvent(ev: Event) void {
++        ev.synchronize() catch {};
++    }
++
++    pub fn syncContext(ev: Event) void {
++        _ = ev.d.api.cuCtxSynchronize();
++    }
++};
++
+ /// L4c: Decode-only double-buffered pinned host staging + per-slot CUDA event fencing + GPU FP8->BF16 decode +
+ /// fixed-cap thread-safe RAM LRU cache (0 B disk). Keeps prefill's pageable `eh.rows` / `eh.wk_rows` / `eh.ahead_rows`
+ /// completely untouched and leaves MXFP4 tables on the existing CPU `engram.decodeRow` path.
+-pub const DecodeEngram = struct {
+-    pub const Slot = struct {
+-        host_w: cuda.HostBuffer,
+-        host_s: cuda.HostBuffer,
+-        dma_done: cuda.Event,
+-        in_use: bool = false,
+-    };
++pub fn DecodeEngramImpl(comptime B: type) type {
++    return struct {
++        const Self = @This();
++
++        pub const Slot = struct {
++            host_w: B.HostBuffer,
++            host_s: B.HostBuffer,
++            dma_done: B.Event,
++            in_use: bool = false,
++            quarantined: bool = false,
++        };
+ 
+-    gpa: std.mem.Allocator,
+-    gpu: engram_gpu.Kernels,
+-    n_layers: usize,
+-    k: usize,
+-    row_w: usize,
+-    row_s: usize,
+-    dim: usize,
+-    max_m: usize,
+-    slots: [2][2]Slot = undefined,
+-    cur_buf: [2]u1 = .{ 0, 0 },
+-    active_buf: [2]u1 = .{ 0, 0 },
+-    dev_w: [2]u64 = .{ 0, 0 },
+-    dev_s: [2]u64 = .{ 0, 0 },
+-    caches: [2]?engram_cache.LruCache = .{ null, null },
+-    miss_ids: [2][]i64 = .{ &.{}, &.{} },
+-    miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
+-    miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
+-    miss_n: [2]usize = .{ 0, 0 },
+-
+-    /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
+-    pub fn init(
+         gpa: std.mem.Allocator,
+-        d: *const cuda.Driver,
+-        arena: *Arena,
+-        c: *const Config,
+-        tables: *const engram_io.Tables,
++        gpu: B.Kernels,
++        n_layers: usize,
+         k: usize,
+-        max_rows: usize,
+-        cache_bytes: usize,
+-    ) !?*DecodeEngram {
+-        const layers = c.engram_layers.slice();
+-        const n_layers = @min(2, layers.len);
+-        if (n_layers == 0 or k == 0 or max_rows == 0 or !cuda.kernels.available) return null;
+-        // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
+-        var row_w: usize = 0;
+-        var row_s: usize = 0;
+-        var dim: usize = 0;
+-        for (0..n_layers) |j| {
+-            const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
+-            if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
+-            if (j == 0) {
+-                row_w = tbl.row_w;
+-                row_s = tbl.row_s;
+-                dim = tbl.dim();
+-            } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
+-                return null;
+-            }
+-        }
+-        const dec = try gpa.create(DecodeEngram);
+-        errdefer gpa.destroy(dec);
+-        dec.* = .{
+-            .gpa = gpa,
+-            .gpu = try engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram),
+-            .n_layers = n_layers,
+-            .k = k,
+-            .row_w = row_w,
+-            .row_s = row_s,
+-            .dim = dim,
+-            .max_m = max_rows * k,
+-        };
+-        errdefer dec.gpu.unload();
+-        var init_slots: usize = 0;
+-        errdefer {
+-            for (0..init_slots) |idx| {
+-                const lj = idx / 2;
+-                const b = idx % 2;
+-                dec.slots[lj][b].dma_done.deinit();
+-                dec.slots[lj][b].host_s.free();
+-                dec.slots[lj][b].host_w.free();
+-            }
+-            for (0..n_layers) |lj| {
+-                if (dec.caches[lj]) |*ca| ca.deinit(gpa);
+-                if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
+-                if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
+-                if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
++        row_w: usize,
++        row_s: usize,
++        dim: usize,
++        max_m: usize,
++        slots: [2][2]Slot = undefined,
++        cur_buf: [2]u1 = .{ 0, 0 },
++        active_buf: [2]u1 = .{ 0, 0 },
++        dev_w: [2]u64 = .{ 0, 0 },
++        dev_s: [2]u64 = .{ 0, 0 },
++        caches: [2]?engram_cache.LruCache = .{ null, null },
++        miss_ids: [2][]i64 = .{ &.{}, &.{} },
++        miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
++        miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
++        miss_n: [2]usize = .{ 0, 0 },
++
++        /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
++        pub fn init(
++            gpa: std.mem.Allocator,
++            d: B.Driver,
++            arena: B.ArenaPtr,
++            c: *const Config,
++            tables: *const engram_io.Tables,
++            k: usize,
++            max_rows: usize,
++            cache_bytes: usize,
++        ) !?*Self {
++            const layers = c.engram_layers.slice();
++            const n_layers = @min(2, layers.len);
++            if (n_layers == 0 or k == 0 or max_rows == 0 or !B.available()) return null;
++            // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
++            var row_w: usize = 0;
++            var row_s: usize = 0;
++            var dim: usize = 0;
++            for (0..n_layers) |j| {
++                const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
++                if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
++                if (j == 0) {
++                    row_w = tbl.row_w;
++                    row_s = tbl.row_s;
++                    dim = tbl.dim();
++                } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
++                    return null;
++                }
+             }
+-        }
+-        const per_layer_cache = cache_bytes / n_layers;
+-        for (0..n_layers) |j| {
+-            dec.dev_w[j] = try arena.take(dec.max_m * row_w);
+-            dec.dev_s[j] = try arena.take(dec.max_m * row_s);
+-            dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
+-            dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
+-            dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
+-            for (0..2) |b| {
+-                var hw = try cuda.HostBuffer.alloc(d, dec.max_m * row_w);
+-                errdefer hw.free();
+-                var hs = try cuda.HostBuffer.alloc(d, dec.max_m * row_s);
+-                errdefer hs.free();
+-                const ev = try cuda.Event.init(d, false);
+-                dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false };
+-                init_slots += 1;
++            const dec = try gpa.create(Self);
++            errdefer gpa.destroy(dec);
++            dec.* = .{
++                .gpa = gpa,
++                .gpu = try B.loadKernels(d),
++                .n_layers = n_layers,
++                .k = k,
++                .row_w = row_w,
++                .row_s = row_s,
++                .dim = dim,
++                .max_m = max_rows * k,
++            };
++            errdefer B.unloadKernels(&dec.gpu);
++            var init_slots: usize = 0;
++            errdefer {
++                for (0..init_slots) |idx| {
++                    const lj = idx / 2;
++                    const b = idx % 2;
++                    B.deinitEvent(&dec.slots[lj][b].dma_done);
++                    B.freeHost(&dec.slots[lj][b].host_s);
++                    B.freeHost(&dec.slots[lj][b].host_w);
++                }
++                for (0..n_layers) |lj| {
++                    if (dec.caches[lj]) |*ca| ca.deinit(gpa);
++                    if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
++                    if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
++                    if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
++                }
+             }
+-            if (per_layer_cache > 0) {
+-                dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
++            const per_layer_cache = cache_bytes / n_layers;
++            for (0..n_layers) |j| {
++                dec.dev_w[j] = try B.takeArena(arena, dec.max_m * row_w);
++                dec.dev_s[j] = try B.takeArena(arena, dec.max_m * row_s);
++                dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
++                dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
++                dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
++                for (0..2) |b| {
++                    var hw = try B.allocHost(d, dec.max_m * row_w);
++                    errdefer B.freeHost(&hw);
++                    var hs = try B.allocHost(d, dec.max_m * row_s);
++                    errdefer B.freeHost(&hs);
++                    const ev = try B.initEvent(d);
++                    dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false, .quarantined = false };
++                    init_slots += 1;
++                }
++                if (per_layer_cache > 0) {
++                    dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
++                }
+             }
++            return dec;
+         }
+-        return dec;
+-    }
+ 
+-    pub fn deinit(dec: *DecodeEngram) void {
+-        const gpa = dec.gpa;
+-        for (0..dec.n_layers) |j| {
+-            for (0..2) |b| {
+-                if (dec.slots[j][b].in_use) dec.slots[j][b].dma_done.synchronize() catch {};
+-                dec.slots[j][b].dma_done.deinit();
+-                dec.slots[j][b].host_s.free();
+-                dec.slots[j][b].host_w.free();
++        pub fn deinit(dec: *Self) void {
++            const gpa = dec.gpa;
++            for (0..dec.n_layers) |j| {
++                for (0..2) |b| {
++                    if (dec.slots[j][b].quarantined) {
++                        B.syncContext(dec.slots[j][b].dma_done);
++                    } else if (dec.slots[j][b].in_use) {
++                        B.syncEvent(dec.slots[j][b].dma_done);
++                    }
++                    B.deinitEvent(&dec.slots[j][b].dma_done);
++                    B.freeHost(&dec.slots[j][b].host_s);
++                    B.freeHost(&dec.slots[j][b].host_w);
++                }
++                if (dec.caches[j]) |*ca| ca.deinit(gpa);
++                gpa.free(dec.miss_ids[j]);
++                gpa.free(dec.miss_dst_w[j]);
++                gpa.free(dec.miss_dst_s[j]);
+             }
+-            if (dec.caches[j]) |*ca| ca.deinit(gpa);
+-            gpa.free(dec.miss_ids[j]);
+-            gpa.free(dec.miss_dst_w[j]);
+-            gpa.free(dec.miss_dst_s[j]);
++            B.unloadKernels(&dec.gpu);
++            gpa.destroy(dec);
+         }
+-        dec.gpu.unload();
+-        gpa.destroy(dec);
+-    }
+-};
++    };
++}
++
++pub const DecodeEngram = DecodeEngramImpl(CudaDecodeEngramBackend);
+ 
+ /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
+ /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
+@@ -2224,6 +2285,159 @@ test "L1a-8192 Engram worker ring depth avoids 4x2048 interleaved deadlock" {
+     try std.testing.expect(engramWorkerCanStream(4, 4)); // 8192 deadlock-free on 4-slot ring
+ }
+ 
++test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, kernels, and caches under FailingAllocator and resource failures" {
++    const FakeState = struct {
++        live_kernels: usize = 0,
++        live_hosts: usize = 0,
++        live_events: usize = 0,
++        event_syncs: usize = 0,
++        ctx_syncs: usize = 0,
++        arena_cursor: u64 = 0x1000,
++        op_index: usize = 0,
++        fail_op: usize = std.math.maxInt(usize),
++
++        fn tick(self: *@This()) !void {
++            if (self.op_index == self.fail_op) return error.SimulatedCudaFailure;
++            self.op_index += 1;
++        }
++    };
++    const FakeBackend = struct {
++        pub const Kernels = struct { state: *FakeState };
++        pub const HostBuffer = struct { state: *FakeState, bytes_len: usize };
++        pub const Event = struct { state: *FakeState };
++        pub const Driver = *FakeState;
++        pub const ArenaPtr = *FakeState;
++
++        pub fn available() bool {
++            return true;
++        }
++        pub fn loadKernels(d: Driver) !Kernels {
++            try d.tick();
++            d.live_kernels += 1;
++            return .{ .state = d };
++        }
++        pub fn unloadKernels(k: *Kernels) void {
++            std.debug.assert(k.state.live_kernels > 0);
++            k.state.live_kernels -= 1;
++        }
++        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
++            try arena.tick();
++            const ptr = arena.arena_cursor;
++            arena.arena_cursor += bytes;
++            return ptr;
++        }
++        pub fn allocHost(d: Driver, bytes: usize) !HostBuffer {
++            try d.tick();
++            d.live_hosts += 1;
++            return .{ .state = d, .bytes_len = bytes };
++        }
++        pub fn freeHost(b: *HostBuffer) void {
++            std.debug.assert(b.state.live_hosts > 0);
++            b.state.live_hosts -= 1;
++        }
++        pub fn initEvent(d: Driver) !Event {
++            try d.tick();
++            d.live_events += 1;
++            return .{ .state = d };
++        }
++        pub fn deinitEvent(ev: *Event) void {
++            std.debug.assert(ev.state.live_events > 0);
++            ev.state.live_events -= 1;
++        }
++        pub fn syncEvent(ev: Event) void {
++            ev.state.event_syncs += 1;
++        }
++        pub fn syncContext(ev: Event) void {
++            ev.state.ctx_syncs += 1;
++        }
++    };
++    const FakeDecodeEngram = DecodeEngramImpl(FakeBackend);
++
++    var cfg: Config = undefined;
++    cfg.engram_layers = .{};
++    cfg.engram_layers.items[0] = 1;
++    cfg.engram_layers.items[1] = 15;
++    cfg.engram_layers.len = 2;
++
++    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
++    defer tables.layers.deinit(std.testing.allocator);
++    const tbl: engram_io.Table = .{
++        .fd_w = -1,
++        .fd_s = -1,
++        .fd_wd = -1,
++        .fd_sd = -1,
++        .base_w = 0,
++        .base_s = 0,
++        .rows = 64,
++        .row_w = 64,
++        .row_s = 2,
++    };
++    try tables.layers.put(std.testing.allocator, 1, tbl);
++    try tables.layers.put(std.testing.allocator, 15, tbl);
++
++    // 1. Exhaustive heap allocation failure injection across DecodeEngram.init (including LruCache allocations).
++    var alloc_failures: usize = 0;
++    var fail_idx: usize = 0;
++    while (fail_idx < 64) : (fail_idx += 1) {
++        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
++        var state: FakeState = .{};
++        const res = FakeDecodeEngram.init(fa.allocator(), &state, &state, &cfg, &tables, 4, 8, 16384);
++        if (res) |opt_dec| {
++            const dec = opt_dec.?;
++            try std.testing.expectEqual(@as(usize, 1), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 8), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 4), state.live_events);
++            dec.deinit();
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++            if (!fa.has_induced_failure) break;
++        } else |err| {
++            try std.testing.expectEqual(error.OutOfMemory, err);
++            alloc_failures += 1;
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++        }
++    }
++    // Must have exercised at least: dec struct + 2 layers * 3 miss slices = 7 OOM unwinds.
++    try std.testing.expect(alloc_failures >= 7);
++
++    // 2. Exhaustive CUDA resource failure injection (loadKernels, arena take, host_w, host_s, event across both layers).
++    var cuda_failures: usize = 0;
++    var op_idx: usize = 0;
++    while (op_idx < 32) : (op_idx += 1) {
++        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
++        var state: FakeState = .{ .fail_op = op_idx };
++        const res = FakeDecodeEngram.init(fa.allocator(), &state, &state, &cfg, &tables, 4, 8, 16384);
++        if (res) |opt_dec| {
++            const dec = opt_dec.?;
++            dec.slots[0][0].in_use = true;
++            dec.slots[1][1].in_use = true;
++            dec.slots[1][1].quarantined = true;
++            dec.deinit();
++            try std.testing.expectEqual(@as(usize, 1), state.event_syncs);
++            try std.testing.expectEqual(@as(usize, 1), state.ctx_syncs);
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++            break;
++        } else |err| {
++            try std.testing.expectEqual(error.SimulatedCudaFailure, err);
++            cuda_failures += 1;
++            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
++            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
++            try std.testing.expectEqual(@as(usize, 0), state.live_events);
++            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
++        }
++    }
++    // 1 kernel load + 2 layers * (2 arena takes + 2 slots * (host_w + host_s + event)) = 17 CUDA ops.
++    try std.testing.expectEqual(@as(usize, 17), cuda_failures);
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 34bf227..fa49844 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1334,6 +1334,67 @@ fn aheadRow(j: usize) usize {
+     return j * max_rows;
+ }
+ 
++const CudaDecodeEngramOps = struct {
++    e: *const Engine,
++
++    pub fn memcpyHtoDAsync(self: @This(), dst: u64, src: [*]const u8, bytes: usize) !void {
++        try self.e.d.check(self.e.d.api.cuMemcpyHtoDAsync_v2(dst, src, bytes, self.e.s.handle), "cuMemcpyHtoDAsync");
++    }
++
++    pub fn recordEvent(self: @This(), st: *prompt.DecodeEngram.Slot) !void {
++        try st.dma_done.record(self.e.s);
++    }
++
++    pub fn eventSynchronize(_: @This(), st: *prompt.DecodeEngram.Slot) !void {
++        try st.dma_done.synchronize();
++    }
++
++    pub fn streamSynchronize(self: @This()) !void {
++        try self.e.s.synchronize();
++    }
++};
++
++/// Fence pinned decode Engram slot reuse against any prior round's async HtoD DMA (or a quarantined slot
++/// whose earlier stream drain failed) before CPU/AIO writes into it.
++fn acquireDecodeEngramSlot(ops: anytype, st: anytype) !void {
++    if (st.quarantined) {
++        try ops.streamSynchronize();
++        st.quarantined = false;
++        st.in_use = false;
++    } else if (st.in_use) {
++        try ops.eventSynchronize(st);
++        st.in_use = false;
++    }
++}
++
++/// Async pinned HtoD of raw FP8 weights & scales -> record slot event.
++/// Ownership (`st.in_use = true`) is established immediately once the first HtoD DMA succeeds; if the second
++/// HtoD or `event.record` fails, `errdefer` synchronizes the stream to drain the in-flight DMA(s) before
++/// releasing the slot for reuse (or leaves `st.quarantined = true` if stream sync itself fails).
++fn uploadDecodeEngramSlot(
++    ops: anytype,
++    st: anytype,
++    dev_w: u64,
++    host_w: [*]const u8,
++    bytes_w: usize,
++    dev_s: u64,
++    host_s: [*]const u8,
++    bytes_s: usize,
++) !void {
++    try ops.memcpyHtoDAsync(dev_w, host_w, bytes_w);
++    st.in_use = true;
++    errdefer {
++        if (ops.streamSynchronize()) {
++            st.in_use = false;
++            st.quarantined = false;
++        } else |_| {
++            st.quarantined = true;
++        }
++    }
++    try ops.memcpyHtoDAsync(dev_s, host_s, bytes_s);
++    try ops.recordEvent(st);
++}
++
+ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
+     const c = e.c;
+     const R = rows.ids.len;
+@@ -1366,10 +1427,7 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
+             dec.active_buf[j] = b;
+             const st = &dec.slots[j][b];
+             // Fence pinned buffer reuse against prior round's async HtoD copy before CPU/AIO touches it.
+-            if (st.in_use) {
+-                try st.dma_done.synchronize();
+-                st.in_use = false;
+-            }
++            try acquireDecodeEngramSlot(CudaDecodeEngramOps{ .e = e }, st);
+             const f0 = aheadRow(j) * k;
+             var mn: usize = 0;
+             for (0..R) |r| {
+@@ -1452,10 +1510,16 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
+         }
+         const t2 = stamp(eh);
+         // Async pinned HtoD of raw FP8 weights & scales -> record slot event -> GPU decode to BF16 (0-ULP vs CPU).
+-        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_w[j], st.host_w.bytes.ptr, m * dec.row_w, e.s.handle), "cuMemcpyHtoDAsync");
+-        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_s[j], st.host_s.bytes.ptr, m * dec.row_s, e.s.handle), "cuMemcpyHtoDAsync");
+-        try st.dma_done.record(e.s);
+-        st.in_use = true;
++        try uploadDecodeEngramSlot(
++            CudaDecodeEngramOps{ .e = e },
++            st,
++            dec.dev_w[j],
++            st.host_w.bytes.ptr,
++            m * dec.row_w,
++            dec.dev_s[j],
++            st.host_s.bytes.ptr,
++            m * dec.row_s,
++        );
+         const t3 = stamp(eh);
+         try dec.gpu.decodeSplit(e.s, dec.dev_w[j], dec.dev_s[j], rd.e_in, m, dec.dim);
+         if (eh.io != null) {
+@@ -1503,6 +1567,152 @@ test "context buckets as graph.py makes them" {
+     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+ }
+ 
++test "R2 Blocker #1: decode Engram slot establishes ownership on 1st HtoD and drains stream on 2nd HtoD or event.record failure" {
++    const FakeSlot = struct {
++        in_use: bool = false,
++        quarantined: bool = false,
++        event_recorded: bool = false,
++    };
++    const FakeOps = struct {
++        fail_htod_call: usize = 0, // 1 = fail 1st HtoD, 2 = fail 2nd HtoD
++        fail_record: bool = false,
++        fail_stream_sync: bool = false,
++        htod_calls: usize = 0,
++        in_flight_dmas: usize = 0,
++        stream_syncs: usize = 0,
++        event_syncs: usize = 0,
++        saw_in_use_at_second_htod: bool = false,
++        saw_in_use_at_record: bool = false,
++        slot_ref: *FakeSlot,
++
++        pub fn memcpyHtoDAsync(self: *@This(), _: u64, _: [*]const u8, _: usize) !void {
++            self.htod_calls += 1;
++            if (self.htod_calls == 2) self.saw_in_use_at_second_htod = self.slot_ref.in_use;
++            if (self.htod_calls == self.fail_htod_call) return error.HtoDFailed;
++            self.in_flight_dmas += 1;
++        }
++
++        pub fn recordEvent(self: *@This(), st: *FakeSlot) !void {
++            self.saw_in_use_at_record = st.in_use;
++            if (self.fail_record) return error.EventRecordFailed;
++            st.event_recorded = true;
++        }
++
++        pub fn eventSynchronize(self: *@This(), st: *FakeSlot) !void {
++            // Event sync can only drain DMAs if an event was actually recorded after them.
++            try std.testing.expect(st.event_recorded);
++            self.event_syncs += 1;
++            self.in_flight_dmas = 0;
++            st.event_recorded = false;
++        }
++
++        pub fn streamSynchronize(self: *@This()) !void {
++            if (self.fail_stream_sync) return error.StreamSyncFailed;
++            self.stream_syncs += 1;
++            self.in_flight_dmas = 0;
++        }
++    };
++
++    var dummy_w: [64]u8 = @splat(0xaa);
++    var dummy_s: [2]u8 = @splat(0xbb);
++
++    // Case 0: Normal path -> both HtoD + event record succeed -> reuse drains via eventSynchronize.
++    {
++        var st: FakeSlot = .{};
++        var ops: FakeOps = .{ .slot_ref = &st };
++        try acquireDecodeEngramSlot(&ops, &st);
++        try uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len);
++        try std.testing.expect(st.in_use);
++        try std.testing.expect(!st.quarantined);
++        try std.testing.expect(st.event_recorded);
++        try std.testing.expectEqual(@as(usize, 2), ops.in_flight_dmas);
++        try std.testing.expectEqual(@as(usize, 0), ops.stream_syncs);
++        // Next round reuses slot: must wait on event and clear in_use before CPU writes.
++        try acquireDecodeEngramSlot(&ops, &st);
++        try std.testing.expect(!st.in_use);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expectEqual(@as(usize, 1), ops.event_syncs);
++    }
++
++    // Case 1: Failure point 0 (1st HtoD fails) -> no DMA enqueued, in_use stays false, no stream sync needed.
++    {
++        var st: FakeSlot = .{};
++        var ops: FakeOps = .{ .fail_htod_call = 1, .slot_ref = &st };
++        try std.testing.expectError(
++            error.HtoDFailed,
++            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
++        );
++        try std.testing.expect(!st.in_use);
++        try std.testing.expect(!st.quarantined);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expectEqual(@as(usize, 0), ops.stream_syncs);
++    }
++
++    // Case 2: Failure point 1 (1st HtoD succeeds, 2nd HtoD fails) -> ownership was established on 1st HtoD,
++    // errdefer drains stream BEFORE releasing slot, and subsequent reuse observes 0 undrained DMAs.
++    {
++        var st: FakeSlot = .{};
++        var ops: FakeOps = .{ .fail_htod_call = 2, .slot_ref = &st };
++        try std.testing.expectError(
++            error.HtoDFailed,
++            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
++        );
++        try std.testing.expect(ops.saw_in_use_at_second_htod);
++        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expect(!st.in_use);
++        try std.testing.expect(!st.quarantined);
++        // Immediate reuse is safe and sees zero undrained DMA.
++        try acquireDecodeEngramSlot(&ops, &st);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expect(!st.in_use);
++    }
++
++    // Case 3: Failure point 2 (both HtoDs succeed, event.record fails) -> errdefer drains both in-flight DMAs
++    // before clearing in_use, and subsequent reuse observes 0 undrained DMAs.
++    {
++        var st: FakeSlot = .{};
++        var ops: FakeOps = .{ .fail_record = true, .slot_ref = &st };
++        try std.testing.expectError(
++            error.EventRecordFailed,
++            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
++        );
++        try std.testing.expect(ops.saw_in_use_at_second_htod);
++        try std.testing.expect(ops.saw_in_use_at_record);
++        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expect(!st.in_use);
++        try std.testing.expect(!st.quarantined);
++        try acquireDecodeEngramSlot(&ops, &st);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expect(!st.in_use);
++    }
++
++    // Case 4: Compound failure (event.record fails AND streamSynchronize fails) -> slot stays quarantined & in_use
++    // so reuse cannot overwrite pinned memory until streamSynchronize succeeds (never trusts unrecorded event).
++    {
++        var st: FakeSlot = .{};
++        var ops: FakeOps = .{ .fail_record = true, .fail_stream_sync = true, .slot_ref = &st };
++        try std.testing.expectError(
++            error.EventRecordFailed,
++            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
++        );
++        try std.testing.expect(st.in_use);
++        try std.testing.expect(st.quarantined);
++        try std.testing.expectEqual(@as(usize, 2), ops.in_flight_dmas);
++        // Reuse refuses while stream still fails.
++        try std.testing.expectError(error.StreamSyncFailed, acquireDecodeEngramSlot(&ops, &st));
++        try std.testing.expect(st.in_use and st.quarantined);
++        // Once stream recovers, acquire drains via streamSynchronize (not stale eventSynchronize).
++        ops.fail_stream_sync = false;
++        try acquireDecodeEngramSlot(&ops, &st);
++        try std.testing.expect(!st.in_use and !st.quarantined);
++        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
++        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
++        try std.testing.expectEqual(@as(usize, 0), ops.event_syncs);
++    }
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+-- 
+2.43.0
+
